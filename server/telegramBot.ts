@@ -101,7 +101,7 @@ export async function evaluatePlayerSubscription(params: {
   telegramId: number | null;
   isTelegramVerified: boolean;
 }): Promise<SubscriptionStatus> {
-  const config = getSubscriptionConfig();
+  const config = await getSubscriptionConfig();
   const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim() || '';
   const botConfigured = botToken.length > 0;
   const telegramUserVerified = Boolean(
@@ -119,7 +119,7 @@ export async function evaluatePlayerSubscription(params: {
     effectiveRequiredCount <= 0 ||
     config.channels.length === 0
   ) {
-    const checkedAt = recordPlayerSubscriptionVerification(
+    const checkedAt = await recordPlayerSubscriptionVerification(
       params.playerId,
       true,
       config.channels.map((c) => c.id),
@@ -144,7 +144,7 @@ export async function evaluatePlayerSubscription(params: {
 
   // Mandatory subscription enabled, but server lacks Bot Token
   if (!botConfigured) {
-    const checkedAt = recordPlayerSubscriptionVerification(
+    const checkedAt = await recordPlayerSubscriptionVerification(
       params.playerId,
       false,
       [],
@@ -170,7 +170,7 @@ export async function evaluatePlayerSubscription(params: {
 
   // Mandatory subscription enabled, but session does not carry verified Telegram initData
   if (!telegramUserVerified || !params.telegramId) {
-    const checkedAt = recordPlayerSubscriptionVerification(
+    const checkedAt = await recordPlayerSubscriptionVerification(
       params.playerId,
       false,
       [],
@@ -231,7 +231,7 @@ export async function evaluatePlayerSubscription(params: {
   );
 
   const isSubscribed = verifiedIds.length >= effectiveRequiredCount;
-  const checkedAt = recordPlayerSubscriptionVerification(
+  const checkedAt = await recordPlayerSubscriptionVerification(
     params.playerId,
     isSubscribed,
     verifiedIds,
@@ -266,7 +266,7 @@ export async function checkBotAdminPermissionsOnChannels(): Promise<{
   results: AdminChannelCheckResult[];
 }> {
   const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim() || '';
-  const config = getSubscriptionConfig();
+  const config = await getSubscriptionConfig();
 
   if (!botToken) {
     return {

@@ -131,8 +131,11 @@ export function pushNotificationToPlayer(
   });
 }
 
-function notifyFriendsOnlineStatus(playerId: string, online: boolean): void {
-  const friendIds = getFriendIds(playerId);
+async function notifyFriendsOnlineStatus(
+  playerId: string,
+  online: boolean,
+): Promise<void> {
+  const friendIds = await getFriendIds(playerId);
   if (friendIds.length === 0) return;
   const msg: WsServerMessage = {
     type: 'FRIEND_STATUS_CHANGED',
@@ -148,9 +151,11 @@ export function getOnlinePlayersCount(): number {
   return playerSockets.size;
 }
 
-function buildPlayerInfo(playerId: string | null): RoomPlayerInfo | null {
+async function buildPlayerInfo(
+  playerId: string | null,
+): Promise<RoomPlayerInfo | null> {
   if (!playerId) return null;
-  const user = getUserById(playerId);
+  const user = await getUserById(playerId);
   if (!user) return null;
   const connected = (playerSockets.get(playerId)?.size ?? 0) > 0;
   return {
@@ -187,10 +192,14 @@ function getEffectiveClocks(room: InternalRoom): {
   };
 }
 
-export function serializeRoomState(
+export async function serializeRoomState(
   room: InternalRoom,
-): OnlineCheckersRoomState {
+): Promise<OnlineCheckersRoomState> {
   const clocks = getEffectiveClocks(room);
+  const [whitePlayer, blackPlayer] = await Promise.all([
+    buildPlayerInfo(room.whitePlayerId),
+    buildPlayerInfo(room.blackPlayerId),
+  ]);
   return {
     roomId: room.roomId,
     roomCode: room.roomCode,
@@ -208,8 +217,8 @@ export function serializeRoomState(
     capturedByBlack: room.capturedByBlack,
     kingsPromoted: room.kingsPromoted,
     moveHistory: room.moveHistory,
-    whitePlayer: buildPlayerInfo(room.whitePlayerId),
-    blackPlayer: buildPlayerInfo(room.blackPlayerId),
+    whitePlayer,
+    blackPlayer,
     whiteTimeMs: clocks.whiteTimeMs,
     blackTimeMs: clocks.blackTimeMs,
     turnStartedAt: room.turnStartedAt,
@@ -223,10 +232,10 @@ export function serializeRoomState(
   };
 }
 
-function broadcastRoomState(room: InternalRoom): void {
+async function broadcastRoomState(room: InternalRoom): Promise<void> {
   const msg: WsServerMessage = {
     type: 'ROOM_STATE',
-    room: serializeRoomState(room),
+    room: await serializeRoomState(room),
   };
   if (room.whitePlayerId) sendToPlayer(room.whitePlayerId, msg);
   if (room.blackPlayerId) sendToPlayer(room.blackPlayerId, msg);
@@ -243,32 +252,34 @@ function clearDisconnectTimers(room: InternalRoom): void {
   }
 }
 
-function concludeRoomMatch(
+async function concludeRoomMatch(
   room: InternalRoom,
   winner: PlayerColor | 'draw',
   reason: string,
-): void {
+): Promise<void> {
   if (room.status === 'finished') return;
+  room.status = 'finished';
   clearDisconnectTimers(room);
 
   const clocks = getEffectiveClocks(room);
   room.whiteTimeMs = clocks.whiteTimeMs;
   room.blackTimeMs = clocks.blackTimeMs;
   room.turnStartedAt = null;
-  room.status = 'finished';
   room.winner = winner;
   room.winReason = reason;
   room.drawOfferBy = null;
   room.updatedAt = Date.now();
 
   if (room.whitePlayerId && room.blackPlayerId) {
-    const whiteUser = getUserById(room.whitePlayerId);
-    const blackUser = getUserById(room.blackPlayerId);
+    const [whiteUser, blackUser] = await Promise.all([
+      getUserById(room.whitePlayerId),
+      getUserById(room.blackPlayerId),
+    ]);
     const durationSec = room.matchStartedAt
       ? Math.max(1, Math.round((Date.now() - room.matchStartedAt) / 1000))
       : 1;
 
-    const deltas = finalizeMatchInDb({
+    const deltas = await finalizeMatchInDb({
       matchId: `${room.roomId}_${room.matchSeq}`,
       gameId: 'checkers',
       mode: room.isPrivate ? 'online_friend' : 'online_ranked',
@@ -289,15 +300,11 @@ function concludeRoomMatch(
       black: deltas.blackDelta,
     };
 
-    const leaderboard = getTopLeaderboard(3, isPlayerOnline);
-    const updatedWhite = getUserById(
-      room.whitePlayerId,
-      Boolean(whiteUser?.isTelegramVerified),
-    );
-    const updatedBlack = getUserById(
-      room.blackPlayerId,
-      Boolean(blackUser?.isTelegramVerified),
-    );
+    const [leaderboard, updatedWhite, updatedBlack] = await Promise.all([
+      getTopLeaderboard(3, isPlayerOnline),
+      getUserById(room.whitePlayerId, Boolean(whiteUser?.isTelegramVerified)),
+      getUserById(room.blackPlayerId, Boolean(blackUser?.isTelegramVerified)),
+    ]);
 
     if (updatedWhite) {
       sendToPlayer(room.whitePlayerId, {
@@ -315,7 +322,7 @@ function concludeRoomMatch(
     }
   }
 
-  broadcastRoomState(room);
+  await broadcastRoomState(room);
 }
 
 function createRoomInternal(params: {
@@ -382,9 +389,9 @@ function removeFromQueue(playerId: string): void {
   }
 }
 
-export function getActiveRoomForPlayer(
+export async function getActiveRoomForPlayer(
   playerId: string,
-): OnlineCheckersRoomState | null {
+): Promise<OnlineCheckersRoomState | null> {
   const roomId = playerActiveRoomId.get(playerId);
   if (!roomId) return null;
   const room = roomsById.get(roomId);
@@ -399,7 +406,10 @@ export function getActiveRoomForPlayer(
   return serializeRoomState(room);
 }
 
-export function registerPlayerSocket(playerId: string, ws: WebSocket): void {
+export async function registerPlayerSocket(
+  playerId: string,
+  ws: WebSocket,
+): Promise<void> {
   let set = playerSockets.get(playerId);
   const wasOffline = !set || set.size === 0;
   if (!set) {
@@ -422,18 +432,21 @@ export function registerPlayerSocket(playerId: string, ws: WebSocket): void {
         delete room.disconnectTimers.black;
       }
       if (room.status === 'playing' || room.status === 'waiting') {
-        broadcastRoomState(room);
+        await broadcastRoomState(room);
       }
     }
   }
 
   broadcastOnlineCount();
   if (wasOffline) {
-    notifyFriendsOnlineStatus(playerId, true);
+    await notifyFriendsOnlineStatus(playerId, true);
   }
 }
 
-export function unregisterPlayerSocket(playerId: string, ws: WebSocket): void {
+export async function unregisterPlayerSocket(
+  playerId: string,
+  ws: WebSocket,
+): Promise<void> {
   const set = playerSockets.get(playerId);
   let wentOffline = false;
   if (set) {
@@ -455,12 +468,18 @@ export function unregisterPlayerSocket(playerId: string, ws: WebSocket): void {
                 ? 'black'
                 : null;
           if (color) {
-            broadcastRoomState(room);
+            await broadcastRoomState(room);
             room.disconnectTimers[color] = setTimeout(() => {
               const stillOffline = (playerSockets.get(playerId)?.size ?? 0) === 0;
               if (stillOffline && room.status === 'playing') {
                 const opp = getOpponent(color);
-                concludeRoomMatch(room, opp, 'Соперник отключился и не вернулся в игру');
+                concludeRoomMatch(
+                  room,
+                  opp,
+                  'Соперник отключился и не вернулся в игру',
+                ).catch((err) => {
+                  console.error('Failed to conclude disconnected match:', err);
+                });
               }
             }, RECONNECT_GRACE_MS);
           }
@@ -471,15 +490,15 @@ export function unregisterPlayerSocket(playerId: string, ws: WebSocket): void {
 
   broadcastOnlineCount();
   if (wentOffline) {
-    notifyFriendsOnlineStatus(playerId, false);
+    await notifyFriendsOnlineStatus(playerId, false);
   }
 }
 
-export function handleWsClientMessage(
+export async function handleWsClientMessage(
   playerId: string,
   ws: WebSocket,
   rawMsg: WsClientMessage,
-): void {
+): Promise<void> {
   switch (rawMsg.type) {
     case 'PING': {
       sendWs(ws, { type: 'PONG', serverTimeMs: Date.now() });
@@ -487,7 +506,7 @@ export function handleWsClientMessage(
     }
 
     case 'JOIN_MATCHMAKING': {
-      if (!isPlayerSubscriptionSatisfied(playerId)) {
+      if (!(await isPlayerSubscriptionSatisfied(playerId))) {
         sendWs(ws, {
           type: 'MATCHMAKING_STATUS',
           searching: false,
@@ -506,7 +525,7 @@ export function handleWsClientMessage(
         if (existingRoom && existingRoom.status === 'playing') {
           sendWs(ws, {
             type: 'ROOM_STATE',
-            room: serializeRoomState(existingRoom),
+            room: await serializeRoomState(existingRoom),
           });
           return;
         }
@@ -547,7 +566,7 @@ export function handleWsClientMessage(
           whitePlayerId: randomize ? opponentId : playerId,
           blackPlayerId: randomize ? playerId : opponentId,
         });
-        broadcastRoomState(room);
+        await broadcastRoomState(room);
       } else {
         matchmakingQueue.push(playerId);
         sendWs(ws, {
@@ -570,7 +589,7 @@ export function handleWsClientMessage(
     }
 
     case 'CREATE_PRIVATE_ROOM': {
-      if (!isPlayerSubscriptionSatisfied(playerId)) {
+      if (!(await isPlayerSubscriptionSatisfied(playerId))) {
         sendWs(ws, {
           type: 'ERROR',
           message: 'Для игры необходимо подписаться на обязательные Telegram-каналы',
@@ -595,12 +614,12 @@ export function handleWsClientMessage(
         whitePlayerId: playerId,
         blackPlayerId: null,
       });
-      broadcastRoomState(room);
+      await broadcastRoomState(room);
       return;
     }
 
     case 'CHALLENGE_FRIEND': {
-      if (!isPlayerSubscriptionSatisfied(playerId)) {
+      if (!(await isPlayerSubscriptionSatisfied(playerId))) {
         sendWs(ws, {
           type: 'ERROR',
           message: 'Для игры необходимо подписаться на обязательные Telegram-каналы',
@@ -612,8 +631,10 @@ export function handleWsClientMessage(
         sendWs(ws, { type: 'ERROR', message: 'Некорректный получатель вызова' });
         return;
       }
-      const challenger = getUserById(playerId);
-      const targetUser = getUserById(targetPlayerId);
+      const [challenger, targetUser] = await Promise.all([
+        getUserById(playerId),
+        getUserById(targetPlayerId),
+      ]);
       if (!challenger || !targetUser) {
         sendWs(ws, { type: 'ERROR', message: 'Игрок не найден' });
         return;
@@ -637,7 +658,7 @@ export function handleWsClientMessage(
         blackPlayerId: null,
       });
 
-      const notification = createNotification({
+      const notification = await createNotification({
         playerId: targetPlayerId,
         type: 'game_invite',
         title: 'Вызов на партию в шашки',
@@ -650,12 +671,12 @@ export function handleWsClientMessage(
       });
 
       pushNotificationToPlayer(targetPlayerId, notification);
-      broadcastRoomState(room);
+      await broadcastRoomState(room);
       return;
     }
 
     case 'JOIN_PRIVATE_ROOM': {
-      if (!isPlayerSubscriptionSatisfied(playerId)) {
+      if (!(await isPlayerSubscriptionSatisfied(playerId))) {
         sendWs(ws, {
           type: 'ERROR',
           message: 'Для игры необходимо подписаться на обязательные Telegram-каналы',
@@ -678,7 +699,7 @@ export function handleWsClientMessage(
 
       // Allow re-joining own waiting room or resuming active room
       if (room.whitePlayerId === playerId || room.blackPlayerId === playerId) {
-        sendWs(ws, { type: 'ROOM_STATE', room: serializeRoomState(room) });
+        sendWs(ws, { type: 'ROOM_STATE', room: await serializeRoomState(room) });
         return;
       }
 
@@ -694,7 +715,7 @@ export function handleWsClientMessage(
       room.matchStartedAt = Date.now();
       room.updatedAt = Date.now();
       playerActiveRoomId.set(playerId, room.roomId);
-      broadcastRoomState(room);
+      await broadcastRoomState(room);
       return;
     }
 
@@ -716,7 +737,7 @@ export function handleWsClientMessage(
         clearTimeout(room.disconnectTimers.black);
         delete room.disconnectTimers.black;
       }
-      sendWs(ws, { type: 'ROOM_STATE', room: serializeRoomState(room) });
+      sendWs(ws, { type: 'ROOM_STATE', room: await serializeRoomState(room) });
       return;
     }
 
@@ -741,8 +762,8 @@ export function handleWsClientMessage(
               ? 'black'
               : null;
         if (myColor) {
-          const user = getUserById(playerId);
-          concludeRoomMatch(
+          const user = await getUserById(playerId);
+          await concludeRoomMatch(
             room,
             getOpponent(myColor),
             `${user?.displayName ?? 'Игрок'} покинул матч`,
@@ -759,7 +780,7 @@ export function handleWsClientMessage(
         return;
       }
       if (room.status !== 'playing') {
-        sendWs(ws, { type: 'ROOM_STATE', room: serializeRoomState(room) });
+        sendWs(ws, { type: 'ROOM_STATE', room: await serializeRoomState(room) });
         return;
       }
 
@@ -779,7 +800,7 @@ export function handleWsClientMessage(
         typeof rawMsg.expectedMoveCount === 'number' &&
         rawMsg.expectedMoveCount !== room.moveCount
       ) {
-        sendWs(ws, { type: 'ROOM_STATE', room: serializeRoomState(room) });
+        sendWs(ws, { type: 'ROOM_STATE', room: await serializeRoomState(room) });
         return;
       }
 
@@ -792,24 +813,24 @@ export function handleWsClientMessage(
         !Number.isInteger(rawMsg.to.col)
       ) {
         sendWs(ws, { type: 'ERROR', message: 'Некорректные координаты хода' });
-        sendWs(ws, { type: 'ROOM_STATE', room: serializeRoomState(room) });
+        sendWs(ws, { type: 'ROOM_STATE', room: await serializeRoomState(room) });
         return;
       }
 
       if (room.currentTurn !== myColor) {
         sendWs(ws, { type: 'ERROR', message: 'Дождитесь своего хода' });
-        sendWs(ws, { type: 'ROOM_STATE', room: serializeRoomState(room) });
+        sendWs(ws, { type: 'ROOM_STATE', room: await serializeRoomState(room) });
         return;
       }
 
       // Check clock before processing move
       const clocks = getEffectiveClocks(room);
       if (myColor === 'white' && clocks.whiteTimeMs <= 0) {
-        concludeRoomMatch(room, 'black', 'У белых закончилось время');
+        await concludeRoomMatch(room, 'black', 'У белых закончилось время');
         return;
       }
       if (myColor === 'black' && clocks.blackTimeMs <= 0) {
-        concludeRoomMatch(room, 'white', 'У чёрных закончилось время');
+        await concludeRoomMatch(room, 'white', 'У чёрных закончилось время');
         return;
       }
 
@@ -825,7 +846,7 @@ export function handleWsClientMessage(
           type: 'ERROR',
           message: 'Недопустимый ход — требуется обязательный бой или верная клетка',
         });
-        sendWs(ws, { type: 'ROOM_STATE', room: serializeRoomState(room) });
+        sendWs(ws, { type: 'ROOM_STATE', room: await serializeRoomState(room) });
         return;
       }
 
@@ -873,7 +894,7 @@ export function handleWsClientMessage(
         room.whiteTimeMs = clocks.whiteTimeMs;
         room.blackTimeMs = clocks.blackTimeMs;
         room.turnStartedAt = Date.now();
-        broadcastRoomState(room);
+        await broadcastRoomState(room);
         return;
       }
 
@@ -894,11 +915,11 @@ export function handleWsClientMessage(
       room.positionCounts[posKey] = (room.positionCounts[posKey] ?? 0) + 1;
 
       if (outcome.winner && outcome.winReason) {
-        concludeRoomMatch(room, outcome.winner, outcome.winReason);
+        await concludeRoomMatch(room, outcome.winner, outcome.winReason);
         return;
       }
 
-      broadcastRoomState(room);
+      await broadcastRoomState(room);
       return;
     }
 
@@ -912,8 +933,8 @@ export function handleWsClientMessage(
             ? 'black'
             : null;
       if (!myColor) return;
-      const user = getUserById(playerId);
-      concludeRoomMatch(
+      const user = await getUserById(playerId);
+      await concludeRoomMatch(
         room,
         getOpponent(myColor),
         `${user?.displayName ?? 'Игрок'} сдался`,
@@ -932,7 +953,7 @@ export function handleWsClientMessage(
             : null;
       if (!myColor || room.drawOfferBy === myColor) return;
       room.drawOfferBy = myColor;
-      broadcastRoomState(room);
+      await broadcastRoomState(room);
       return;
     }
 
@@ -948,10 +969,10 @@ export function handleWsClientMessage(
       if (!myColor || room.drawOfferBy === myColor) return;
 
       if (rawMsg.accept) {
-        concludeRoomMatch(room, 'draw', 'Ничья по соглашению сторон');
+        await concludeRoomMatch(room, 'draw', 'Ничья по соглашению сторон');
       } else {
         room.drawOfferBy = null;
-        broadcastRoomState(room);
+        await broadcastRoomState(room);
       }
       return;
     }
@@ -1000,34 +1021,45 @@ export function handleWsClientMessage(
         room.status = 'playing';
         room.updatedAt = Date.now();
       }
-      broadcastRoomState(room);
+      await broadcastRoomState(room);
       return;
     }
   }
 }
 
 // Authoritative server clock & stale room sweep every 1 second
+let sweepRunning = false;
 setInterval(() => {
-  const now = Date.now();
-  for (const room of roomsById.values()) {
-    if (room.status === 'playing') {
-      const clocks = getEffectiveClocks(room);
-      if (clocks.whiteTimeMs <= 0) {
-        concludeRoomMatch(room, 'black', 'У белых закончилось время');
-      } else if (clocks.blackTimeMs <= 0) {
-        concludeRoomMatch(room, 'white', 'У чёрных закончилось время');
-      }
-    } else if (room.status === 'waiting' && now - room.updatedAt > 30 * 60 * 1000) {
-      room.status = 'cancelled';
-      roomsByCode.delete(room.roomCode);
-      roomsById.delete(room.roomId);
-      if (room.whitePlayerId) {
-        playerActiveRoomId.delete(room.whitePlayerId);
-        sendToPlayer(room.whitePlayerId, {
-          type: 'ROOM_CANCELLED',
-          roomId: room.roomId,
-        });
+  if (sweepRunning) return;
+  sweepRunning = true;
+  (async () => {
+    const now = Date.now();
+    for (const room of roomsById.values()) {
+      if (room.status === 'playing') {
+        const clocks = getEffectiveClocks(room);
+        if (clocks.whiteTimeMs <= 0) {
+          await concludeRoomMatch(room, 'black', 'У белых закончилось время');
+        } else if (clocks.blackTimeMs <= 0) {
+          await concludeRoomMatch(room, 'white', 'У чёрных закончилось время');
+        }
+      } else if (room.status === 'waiting' && now - room.updatedAt > 30 * 60 * 1000) {
+        room.status = 'cancelled';
+        roomsByCode.delete(room.roomCode);
+        roomsById.delete(room.roomId);
+        if (room.whitePlayerId) {
+          playerActiveRoomId.delete(room.whitePlayerId);
+          sendToPlayer(room.whitePlayerId, {
+            type: 'ROOM_CANCELLED',
+            roomId: room.roomId,
+          });
+        }
       }
     }
-  }
+  })()
+    .catch((err) => {
+      console.error('Error in room sweep:', err);
+    })
+    .finally(() => {
+      sweepRunning = false;
+    });
 }, 1000);

@@ -1,6 +1,5 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
@@ -20,10 +19,13 @@ import {
   type AuthenticatedRequest,
 } from './server/auth.ts';
 import {
+  checkDatabaseHealth,
   claimAdminPasswordHash,
   createSubscriptionChannel,
+  deleteChannelLogoByUrl,
   deleteSubscriptionChannel,
   getAdminPasswordHash,
+  getChannelLogoBinary,
   getFriendIds,
   getFriendRequests,
   getFriendsList,
@@ -35,11 +37,14 @@ import {
   getTopLeaderboard,
   getUnreadNotificationsCount,
   getUserById,
+  initDatabase,
+  isDatabaseConfigured,
   isPlayerSubscriptionSatisfied,
   markNotificationsRead,
   removeFriend,
   replacePrimarySubscriptionChannel,
   respondToFriendRequest,
+  saveChannelLogoBinary,
   searchPlayers,
   sendFriendRequest,
   updateSubscriptionChannel,
@@ -72,33 +77,11 @@ import type {
   WsClientMessage,
 } from './src/shared/types.ts';
 
-const PORT = 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
-
-const CHANNEL_LOGO_UPLOAD_DIR = path.resolve(
-  process.cwd(),
-  'data',
-  'uploads',
-  'channel-logos',
-);
-if (!fs.existsSync(CHANNEL_LOGO_UPLOAD_DIR)) {
-  fs.mkdirSync(CHANNEL_LOGO_UPLOAD_DIR, { recursive: true });
-}
-
-function deleteLocalLogoIfOwned(logoUrl: string | null | undefined): void {
-  if (!logoUrl || !logoUrl.startsWith('/uploads/channel-logos/')) return;
-  const filename = logoUrl.slice('/uploads/channel-logos/'.length);
-  if (!/^[a-z0-9-]+\.(png|jpg|webp)$/i.test(filename)) return;
-  const resolved = path.resolve(CHANNEL_LOGO_UPLOAD_DIR, filename);
-  if (!resolved.startsWith(CHANNEL_LOGO_UPLOAD_DIR + path.sep)) return;
-  try {
-    if (fs.existsSync(resolved)) {
-      fs.unlinkSync(resolved);
-    }
-  } catch {
-    // Ignore file cleanup errors
-  }
-}
+const PORT =
+  process.env.NGINX_PORT && process.env.DEFAULT_APP_PORT
+    ? Number(process.env.DEFAULT_APP_PORT) || 3000
+    : Number(process.env.PORT) || 3000;
 
 function detectSafeImageFormat(buf: Buffer): {
   ext: 'png' | 'jpg' | 'webp';
@@ -129,79 +112,130 @@ function detectSafeImageFormat(buf: Buffer): {
 }
 
 async function bootstrapServer() {
+  if (isDatabaseConfigured()) {
+    await initDatabase();
+  } else if (IS_PROD) {
+    throw new Error('DATABASE_URL environment variable is required in production');
+  } else {
+    console.warn(
+      'Warning: DATABASE_URL is not configured. Database-backed API routes will return 503 until DATABASE_URL is set.',
+    );
+  }
+
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '3mb' }));
 
-  // Serve uploaded channel logos safely with strict path confinement
-  app.get('/uploads/channel-logos/:filename', (req, res) => {
-    const filename = String(req.params.filename ?? '');
-    if (!/^[a-z0-9-]+\.(png|jpg|webp)$/i.test(filename)) {
-      res.status(404).end();
-      return;
-    }
-    const resolved = path.resolve(CHANNEL_LOGO_UPLOAD_DIR, filename);
-    if (!resolved.startsWith(CHANNEL_LOGO_UPLOAD_DIR + path.sep)) {
-      res.status(403).end();
-      return;
-    }
-    if (!fs.existsSync(resolved)) {
-      res.status(404).end();
-      return;
-    }
+  app.get('/api/health', async (_req, res) => {
+    const dbConfigured = isDatabaseConfigured();
+    const database = dbConfigured ? await checkDatabaseHealth() : false;
+    res.json({ ok: true, databaseConfigured: dbConfigured, database });
+  });
 
-    const ext = path.extname(filename).toLowerCase();
-    const mime =
-      ext === '.png'
-        ? 'image/png'
-        : ext === '.webp'
-          ? 'image/webp'
-          : 'image/jpeg';
-    res.setHeader('Content-Type', mime);
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cache-Control', 'public, max-age=86400');
-    res.sendFile(resolved);
+  app.use('/api', (req, res, next) => {
+    if (req.path === '/health') {
+      next();
+      return;
+    }
+    if (!isDatabaseConfigured()) {
+      res.status(503).json({
+        error:
+          'База данных PostgreSQL не подключена. Добавьте переменную окружения DATABASE_URL.',
+      });
+      return;
+    }
+    next();
+  });
+
+  // Serve uploaded channel logos from PostgreSQL BYTEA storage
+  app.get('/uploads/channel-logos/:filename', async (req, res) => {
+    try {
+      const filename = String(req.params.filename ?? '');
+      if (!/^[a-z0-9-]+\.(png|jpg|webp)$/i.test(filename)) {
+        res.status(404).end();
+        return;
+      }
+      if (!isDatabaseConfigured()) {
+        res.status(404).end();
+        return;
+      }
+
+      const logo = await getChannelLogoBinary(filename);
+      if (!logo) {
+        res.status(404).end();
+        return;
+      }
+
+      res.setHeader('Content-Type', logo.mimeType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.send(logo.data);
+    } catch (err) {
+      console.error('Failed to serve channel logo:', err);
+      res.status(500).end();
+    }
   });
 
   // 1. Telegram / Guest Auth & Session Bootstrap + Subscription Verification
   app.post('/api/auth/telegram', async (req, res) => {
-    const body = req.body ?? {};
-    const identity = verifyAndExtractTelegramIdentity({
-      initDataRaw:
-        typeof body.initDataRaw === 'string' ? body.initDataRaw : undefined,
-      guestClientId:
-        typeof body.guestClientId === 'string' ? body.guestClientId : undefined,
-      guestProfile:
-        body.guestProfile && typeof body.guestProfile === 'object'
-          ? body.guestProfile
-          : undefined,
-    });
+    try {
+      const body = req.body ?? {};
+      const identity = verifyAndExtractTelegramIdentity({
+        initDataRaw:
+          typeof body.initDataRaw === 'string' ? body.initDataRaw : undefined,
+        guestClientId:
+          typeof body.guestClientId === 'string' ? body.guestClientId : undefined,
+        guestProfile:
+          body.guestProfile && typeof body.guestProfile === 'object'
+            ? body.guestProfile
+            : undefined,
+      });
 
-    const profile = upsertUser(identity);
-    const token = signSessionToken({
-      playerId: profile.playerId,
-      telegramId: profile.telegramId,
-      isTelegramVerified: profile.isTelegramVerified,
-    });
+      const profile = await upsertUser(identity);
+      const token = signSessionToken({
+        playerId: profile.playerId,
+        telegramId: profile.telegramId,
+        isTelegramVerified: profile.isTelegramVerified,
+      });
 
-    const subscriptionStatus = await evaluatePlayerSubscription({
-      playerId: profile.playerId,
-      telegramId: profile.telegramId,
-      isTelegramVerified: profile.isTelegramVerified,
-    });
+      const [
+        subscriptionStatus,
+        leaderboard,
+        history,
+        activeRoom,
+        friendIds,
+        pendingRequestsCount,
+        unreadNotificationsCount,
+      ] = await Promise.all([
+        evaluatePlayerSubscription({
+          playerId: profile.playerId,
+          telegramId: profile.telegramId,
+          isTelegramVerified: profile.isTelegramVerified,
+        }),
+        getTopLeaderboard(3, isPlayerOnline),
+        getPlayerMatchHistory(profile.playerId, 25),
+        getActiveRoomForPlayer(profile.playerId),
+        getFriendIds(profile.playerId),
+        getPendingIncomingCount(profile.playerId),
+        getUnreadNotificationsCount(profile.playerId),
+      ]);
 
-    res.json({
-      token,
-      profile,
-      subscriptionStatus,
-      leaderboard: getTopLeaderboard(3, isPlayerOnline),
-      history: getPlayerMatchHistory(profile.playerId, 25),
-      onlinePlayers: getOnlinePlayersCount(),
-      activeRoom: getActiveRoomForPlayer(profile.playerId),
-      friendsCount: getFriendIds(profile.playerId).length,
-      pendingRequestsCount: getPendingIncomingCount(profile.playerId),
-      unreadNotificationsCount: getUnreadNotificationsCount(profile.playerId),
-    });
+      res.json({
+        token,
+        profile,
+        subscriptionStatus,
+        leaderboard,
+        history,
+        onlinePlayers: getOnlinePlayersCount(),
+        activeRoom,
+        friendsCount: friendIds.length,
+        pendingRequestsCount,
+        unreadNotificationsCount,
+      });
+    } catch (err) {
+      console.error('Auth error:', err);
+      res.status(500).json({ error: 'Ошибка авторизации на сервере' });
+    }
   });
 
   // 2. Authenticated Platform Bootstrap, Subscription Verify, Profile, Leaderboard, Friends & Notifications
@@ -209,30 +243,54 @@ async function bootstrapServer() {
     '/api/bootstrap',
     requireAuthMiddleware,
     async (req: AuthenticatedRequest, res) => {
-      const session = req.authSession!;
-      const profile = getUserById(session.playerId, session.isTelegramVerified);
-      if (!profile) {
-        res.status(404).json({ error: 'Профиль игрока не найден' });
-        return;
+      try {
+        const session = req.authSession!;
+        const profile = await getUserById(
+          session.playerId,
+          session.isTelegramVerified,
+        );
+        if (!profile) {
+          res.status(404).json({ error: 'Профиль игрока не найден' });
+          return;
+        }
+
+        const [
+          subscriptionStatus,
+          leaderboard,
+          history,
+          activeRoom,
+          friendIds,
+          pendingRequestsCount,
+          unreadNotificationsCount,
+        ] = await Promise.all([
+          evaluatePlayerSubscription({
+            playerId: profile.playerId,
+            telegramId: profile.telegramId,
+            isTelegramVerified: session.isTelegramVerified,
+          }),
+          getTopLeaderboard(3, isPlayerOnline),
+          getPlayerMatchHistory(profile.playerId, 25),
+          getActiveRoomForPlayer(profile.playerId),
+          getFriendIds(profile.playerId),
+          getPendingIncomingCount(profile.playerId),
+          getUnreadNotificationsCount(profile.playerId),
+        ]);
+
+        res.json({
+          profile,
+          subscriptionStatus,
+          leaderboard,
+          history,
+          onlinePlayers: getOnlinePlayersCount(),
+          activeRoom,
+          friendsCount: friendIds.length,
+          pendingRequestsCount,
+          unreadNotificationsCount,
+        });
+      } catch (err) {
+        console.error('Bootstrap error:', err);
+        res.status(500).json({ error: 'Ошибка загрузки данных профиля' });
       }
-
-      const subscriptionStatus = await evaluatePlayerSubscription({
-        playerId: profile.playerId,
-        telegramId: profile.telegramId,
-        isTelegramVerified: session.isTelegramVerified,
-      });
-
-      res.json({
-        profile,
-        subscriptionStatus,
-        leaderboard: getTopLeaderboard(3, isPlayerOnline),
-        history: getPlayerMatchHistory(profile.playerId, 25),
-        onlinePlayers: getOnlinePlayersCount(),
-        activeRoom: getActiveRoomForPlayer(profile.playerId),
-        friendsCount: getFriendIds(profile.playerId).length,
-        pendingRequestsCount: getPendingIncomingCount(profile.playerId),
-        unreadNotificationsCount: getUnreadNotificationsCount(profile.playerId),
-      });
     },
   );
 
@@ -240,109 +298,155 @@ async function bootstrapServer() {
     '/api/subscription/verify',
     requireAuthMiddleware,
     async (req: AuthenticatedRequest, res) => {
-      const session = req.authSession!;
-      const profile = getUserById(session.playerId, session.isTelegramVerified);
-      if (!profile) {
-        res.status(404).json({ error: 'Профиль игрока не найден' });
-        return;
+      try {
+        const session = req.authSession!;
+        const profile = await getUserById(
+          session.playerId,
+          session.isTelegramVerified,
+        );
+        if (!profile) {
+          res.status(404).json({ error: 'Профиль игрока не найден' });
+          return;
+        }
+
+        const subscriptionStatus = await evaluatePlayerSubscription({
+          playerId: profile.playerId,
+          telegramId: profile.telegramId,
+          isTelegramVerified: session.isTelegramVerified,
+        });
+
+        res.json({ subscriptionStatus });
+      } catch (err) {
+        console.error('Subscription verify error:', err);
+        res.status(500).json({ error: 'Не удалось проверить подписку' });
       }
-
-      const subscriptionStatus = await evaluatePlayerSubscription({
-        playerId: profile.playerId,
-        telegramId: profile.telegramId,
-        isTelegramVerified: session.isTelegramVerified,
-      });
-
-      res.json({ subscriptionStatus });
     },
   );
 
   // --- Admin Auth & Channel Subscription Configuration Routes ---
 
-  app.get('/api/admin/status', requireAuthMiddleware, (req: AuthenticatedRequest, res) => {
-    const session = req.authSession!;
-    const envConfigured = Boolean(process.env.ADMIN_PASSCODE?.trim());
-    const dbHash = getAdminPasswordHash();
-    const isTgAdmin = isTelegramAdminUser(session);
+  app.get(
+    '/api/admin/status',
+    requireAuthMiddleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const session = req.authSession!;
+        const envConfigured = Boolean(process.env.ADMIN_PASSCODE?.trim());
+        const dbHash = await getAdminPasswordHash();
+        const isTgAdmin = isTelegramAdminUser(session);
 
-    const adminHeader = req.headers['x-admin-token'];
-    const rawAdminToken =
-      typeof adminHeader === 'string' ? adminHeader.trim() : null;
-    const tokenValid = Boolean(verifyAdminToken(rawAdminToken));
+        const adminHeader = req.headers['x-admin-token'];
+        const rawAdminToken =
+          typeof adminHeader === 'string' ? adminHeader.trim() : null;
+        const tokenValid = Boolean(verifyAdminToken(rawAdminToken));
 
-    res.json({
-      isTelegramAdmin: isTgAdmin,
-      passcodeConfigured: envConfigured || Boolean(dbHash),
-      needsFirstRunSetup: !envConfigured && !dbHash && !isTgAdmin,
-      adminAuthenticated: isTgAdmin || tokenValid,
-    });
-  });
-
-  app.post('/api/admin/claim', requireAuthMiddleware, (req: AuthenticatedRequest, res) => {
-    if (process.env.ADMIN_PASSCODE?.trim() || getAdminPasswordHash()) {
-      res.status(409).json({
-        error: 'Пароль администратора уже настроен. Используйте вход по паролю.',
-      });
-      return;
-    }
-
-    const passcode =
-      typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
-    if (passcode.length < 6 || passcode.length > 64) {
-      res.status(400).json({
-        error: 'Пароль администратора должен содержать от 6 до 64 символов',
-      });
-      return;
-    }
-
-    const hash = hashAdminPassword(passcode);
-    const claimed = claimAdminPasswordHash(hash);
-    if (!claimed) {
-      res.status(409).json({ error: 'Пароль администратора уже настроен' });
-      return;
-    }
-
-    const adminToken = signAdminToken(req.authSession!.playerId);
-    res.json({ adminToken });
-  });
-
-  app.post('/api/admin/login', requireAuthMiddleware, (req: AuthenticatedRequest, res) => {
-    const passcode =
-      typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
-    if (!passcode) {
-      res.status(400).json({ error: 'Введите пароль администратора' });
-      return;
-    }
-
-    let valid = false;
-    if (process.env.ADMIN_PASSCODE?.trim()) {
-      valid = verifyEnvAdminPasscode(passcode);
-    } else {
-      const storedHash = getAdminPasswordHash();
-      if (storedHash) {
-        valid = verifyAdminPasswordHash(passcode, storedHash);
+        res.json({
+          isTelegramAdmin: isTgAdmin,
+          passcodeConfigured: envConfigured || Boolean(dbHash),
+          needsFirstRunSetup: !envConfigured && !dbHash && !isTgAdmin,
+          adminAuthenticated: isTgAdmin || tokenValid,
+        });
+      } catch (err) {
+        console.error('Admin status error:', err);
+        res.status(500).json({ error: 'Ошибка проверки статуса администратора' });
       }
-    }
+    },
+  );
 
-    if (!valid) {
-      res.status(401).json({ error: 'Неверный пароль администратора' });
-      return;
-    }
+  app.post(
+    '/api/admin/claim',
+    requireAuthMiddleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        if (process.env.ADMIN_PASSCODE?.trim() || (await getAdminPasswordHash())) {
+          res.status(409).json({
+            error:
+              'Пароль администратора уже настроен. Используйте вход по паролю.',
+          });
+          return;
+        }
 
-    const adminToken = signAdminToken(req.authSession!.playerId);
-    res.json({ adminToken });
-  });
+        const passcode =
+          typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
+        if (passcode.length < 6 || passcode.length > 64) {
+          res.status(400).json({
+            error:
+              'Пароль администратора должен содержать от 6 до 64 символов',
+          });
+          return;
+        }
 
-  app.get('/api/admin/subscription', requireAdminMiddleware, (_req, res) => {
-    res.json({ config: getSubscriptionConfig() });
-  });
+        const hash = hashAdminPassword(passcode);
+        const claimed = await claimAdminPasswordHash(hash);
+        if (!claimed) {
+          res.status(409).json({ error: 'Пароль администратора уже настроен' });
+          return;
+        }
+
+        const adminToken = signAdminToken(req.authSession!.playerId);
+        res.json({ adminToken });
+      } catch (err) {
+        console.error('Admin claim error:', err);
+        res.status(500).json({ error: 'Не удалось сохранить пароль администратора' });
+      }
+    },
+  );
+
+  app.post(
+    '/api/admin/login',
+    requireAuthMiddleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const passcode =
+          typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
+        if (!passcode) {
+          res.status(400).json({ error: 'Введите пароль администратора' });
+          return;
+        }
+
+        let valid = false;
+        if (process.env.ADMIN_PASSCODE?.trim()) {
+          valid = verifyEnvAdminPasscode(passcode);
+        } else {
+          const storedHash = await getAdminPasswordHash();
+          if (storedHash) {
+            valid = verifyAdminPasswordHash(passcode, storedHash);
+          }
+        }
+
+        if (!valid) {
+          res.status(401).json({ error: 'Неверный пароль администратора' });
+          return;
+        }
+
+        const adminToken = signAdminToken(req.authSession!.playerId);
+        res.json({ adminToken });
+      } catch (err) {
+        console.error('Admin login error:', err);
+        res.status(500).json({ error: 'Ошибка входа администратора' });
+      }
+    },
+  );
+
+  app.get(
+    '/api/admin/subscription',
+    requireAdminMiddleware,
+    async (_req, res) => {
+      try {
+        res.json({ config: await getSubscriptionConfig() });
+      } catch (err) {
+        console.error('Admin subscription get error:', err);
+        res.status(500).json({ error: 'Не удалось загрузить настройки подписки' });
+      }
+    },
+  );
 
   app.patch(
     '/api/admin/subscription/settings',
     requireAdminMiddleware,
-    (req, res) => {
+    async (req, res) => {
       try {
-        const config = updateSubscriptionSettings({
+        const config = await updateSubscriptionSettings({
           enabled: req.body?.enabled,
           requiredCount: req.body?.requiredCount,
         });
@@ -378,15 +482,16 @@ async function bootstrapServer() {
           url: typeof req.body?.url === 'string' ? req.body.url : undefined,
         });
 
-        const { config, removedLogoUrls } = replacePrimarySubscriptionChannel({
-          title: resolved.title,
-          url: resolved.url,
-          chatId: resolved.chatId,
-          logoUrl: req.body?.logoUrl,
-        });
+        const { config, removedLogoUrls } =
+          await replacePrimarySubscriptionChannel({
+            title: resolved.title,
+            url: resolved.url,
+            chatId: resolved.chatId,
+            logoUrl: req.body?.logoUrl,
+          });
 
         for (const logo of removedLogoUrls) {
-          deleteLocalLogoIfOwned(logo);
+          await deleteChannelLogoByUrl(logo);
         }
 
         res.json({ config });
@@ -401,15 +506,15 @@ async function bootstrapServer() {
     },
   );
 
-  app.post('/api/admin/channels', requireAdminMiddleware, (req, res) => {
+  app.post('/api/admin/channels', requireAdminMiddleware, async (req, res) => {
     try {
-      createSubscriptionChannel({
+      await createSubscriptionChannel({
         title: req.body?.title,
         url: req.body?.url,
         chatId: req.body?.chatId,
         logoUrl: req.body?.logoUrl,
       });
-      res.json({ config: getSubscriptionConfig() });
+      res.json({ config: await getSubscriptionConfig() });
     } catch (err) {
       res.status(400).json({
         error:
@@ -421,9 +526,9 @@ async function bootstrapServer() {
   app.patch(
     '/api/admin/channels/:channelId',
     requireAdminMiddleware,
-    (req, res) => {
+    async (req, res) => {
       try {
-        const { previousLogoUrl } = updateSubscriptionChannel(
+        const { previousLogoUrl } = await updateSubscriptionChannel(
           String(req.params.channelId ?? ''),
           {
             title: req.body?.title,
@@ -433,9 +538,9 @@ async function bootstrapServer() {
           },
         );
         if (previousLogoUrl) {
-          deleteLocalLogoIfOwned(previousLogoUrl);
+          await deleteChannelLogoByUrl(previousLogoUrl);
         }
-        res.json({ config: getSubscriptionConfig() });
+        res.json({ config: await getSubscriptionConfig() });
       } catch (err) {
         res.status(400).json({
           error:
@@ -448,15 +553,15 @@ async function bootstrapServer() {
   app.delete(
     '/api/admin/channels/:channelId',
     requireAdminMiddleware,
-    (req, res) => {
+    async (req, res) => {
       try {
-        const { deletedLogoUrl } = deleteSubscriptionChannel(
+        const { deletedLogoUrl } = await deleteSubscriptionChannel(
           String(req.params.channelId ?? ''),
         );
         if (deletedLogoUrl) {
-          deleteLocalLogoIfOwned(deletedLogoUrl);
+          await deleteChannelLogoByUrl(deletedLogoUrl);
         }
-        res.json({ config: getSubscriptionConfig() });
+        res.json({ config: await getSubscriptionConfig() });
       } catch (err) {
         res.status(400).json({
           error:
@@ -466,267 +571,407 @@ async function bootstrapServer() {
     },
   );
 
-  app.post('/api/admin/channels/logo', requireAdminMiddleware, (req, res) => {
-    const rawData =
-      typeof req.body?.dataBase64 === 'string' ? req.body.dataBase64.trim() : '';
-    if (!rawData) {
-      res.status(400).json({ error: 'Файл изображения не передан' });
-      return;
-    }
+  app.post(
+    '/api/admin/channels/logo',
+    requireAdminMiddleware,
+    async (req, res) => {
+      try {
+        const rawData =
+          typeof req.body?.dataBase64 === 'string'
+            ? req.body.dataBase64.trim()
+            : '';
+        if (!rawData) {
+          res.status(400).json({ error: 'Файл изображения не передан' });
+          return;
+        }
 
-    const base64Body = rawData.includes(',')
-      ? rawData.slice(rawData.indexOf(',') + 1)
-      : rawData;
+        const base64Body = rawData.includes(',')
+          ? rawData.slice(rawData.indexOf(',') + 1)
+          : rawData;
 
-    const buf = Buffer.from(base64Body, 'base64');
-    if (buf.length === 0 || buf.length > 1.5 * 1024 * 1024) {
-      res.status(400).json({
-        error: 'Размер логотипа не должен превышать 1.5 МБ',
-      });
-      return;
-    }
+        const buf = Buffer.from(base64Body, 'base64');
+        if (buf.length === 0 || buf.length > 1.5 * 1024 * 1024) {
+          res.status(400).json({
+            error: 'Размер логотипа не должен превышать 1.5 МБ',
+          });
+          return;
+        }
 
-    const detected = detectSafeImageFormat(buf);
-    if (!detected) {
-      res.status(400).json({
-        error: 'Поддерживаются только изображения PNG, JPG или WEBP',
-      });
-      return;
-    }
+        const detected = detectSafeImageFormat(buf);
+        if (!detected) {
+          res.status(400).json({
+            error: 'Поддерживаются только изображения PNG, JPG или WEBP',
+          });
+          return;
+        }
 
-    const filename = `${crypto.randomUUID()}.${detected.ext}`;
-    const resolved = path.resolve(CHANNEL_LOGO_UPLOAD_DIR, filename);
-    if (!resolved.startsWith(CHANNEL_LOGO_UPLOAD_DIR + path.sep)) {
-      res.status(400).json({ error: 'Некорректный путь сохранения файла' });
-      return;
-    }
-
-    fs.writeFileSync(resolved, buf);
-    res.json({ logoUrl: `/uploads/channel-logos/${filename}` });
-  });
+        const filename = `${crypto.randomUUID()}.${detected.ext}`;
+        await saveChannelLogoBinary(filename, detected.mime, buf);
+        res.json({ logoUrl: `/uploads/channel-logos/${filename}` });
+      } catch (err) {
+        console.error('Logo upload error:', err);
+        res.status(500).json({ error: 'Не удалось сохранить логотип канала' });
+      }
+    },
+  );
 
   app.post(
     '/api/admin/channels/check-bot',
     requireAdminMiddleware,
     async (_req, res) => {
-      const report = await checkBotAdminPermissionsOnChannels();
-      res.json(report);
+      try {
+        const report = await checkBotAdminPermissionsOnChannels();
+        res.json(report);
+      } catch (err) {
+        console.error('Check bot permissions error:', err);
+        res.status(500).json({ error: 'Не удалось проверить права бота' });
+      }
     },
   );
 
-  app.patch('/api/profile', requireAuthMiddleware, (req: AuthenticatedRequest, res) => {
-    const session = req.authSession!;
-    try {
-      const body = req.body ?? {};
-      const profile = updateUserProfile(session.playerId, session.isTelegramVerified, {
-        displayName: body.displayName,
-        username: body.username,
-        bio: body.bio,
-        avatarUrl: body.avatarUrl,
-      });
-      res.json({ profile });
-    } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'Не удалось обновить профиль',
-      });
-    }
-  });
-
-  app.get('/api/leaderboard', requireAuthMiddleware, (req: AuthenticatedRequest, res) => {
-    const session = req.authSession!;
-    const rawCat = String(req.query.category ?? 'global');
-    const category: LeaderboardCategory =
-      rawCat === 'friends' || rawCat === 'weekly' ? rawCat : 'global';
-    const data = getLeaderboardByCategory(
-      category,
-      session.playerId,
-      isPlayerOnline,
-      100,
-    );
-    res.json(data);
-  });
-
-  app.get('/api/profile/history', requireAuthMiddleware, (req: AuthenticatedRequest, res) => {
-    const session = req.authSession!;
-    res.json({ history: getPlayerMatchHistory(session.playerId, 30) });
-  });
-
-  app.get('/api/friends', requireAuthMiddleware, (req: AuthenticatedRequest, res) => {
-    const session = req.authSession!;
-    const friends = getFriendsList(session.playerId, isPlayerOnline);
-    const { incoming, outgoing } = getFriendRequests(session.playerId);
-    res.json({
-      friends,
-      incomingRequests: incoming,
-      outgoingRequests: outgoing,
-    });
-  });
-
-  app.get('/api/players/search', requireAuthMiddleware, (req: AuthenticatedRequest, res) => {
-    const session = req.authSession!;
-    const q = typeof req.query.q === 'string' ? req.query.q : '';
-    const results = searchPlayers(q, session.playerId, isPlayerOnline);
-    res.json({ results });
-  });
-
-  app.post('/api/friends/request', requireAuthMiddleware, (req: AuthenticatedRequest, res) => {
-    const session = req.authSession!;
-    const targetPlayerId =
-      typeof req.body?.targetPlayerId === 'string' ? req.body.targetPlayerId.trim() : '';
-    if (!targetPlayerId) {
-      res.status(400).json({ error: 'Не указан игрок для заявки' });
-      return;
-    }
-    try {
-      const { request, notification } = sendFriendRequest(
-        session.playerId,
-        targetPlayerId,
-      );
-      pushNotificationToPlayer(targetPlayerId, notification);
-      res.json({ request });
-    } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'Не удалось отправить заявку',
-      });
-    }
-  });
-
-  app.post('/api/friends/respond', requireAuthMiddleware, (req: AuthenticatedRequest, res) => {
-    const session = req.authSession!;
-    const requestId =
-      typeof req.body?.requestId === 'string' ? req.body.requestId.trim() : '';
-    const accept = Boolean(req.body?.accept);
-    if (!requestId) {
-      res.status(400).json({ error: 'Не указан идентификатор заявки' });
-      return;
-    }
-    try {
-      const result = respondToFriendRequest(requestId, session.playerId, accept);
-      if (result.notification) {
-        pushNotificationToPlayer(result.fromPlayerId, result.notification);
+  app.patch(
+    '/api/profile',
+    requireAuthMiddleware,
+    async (req: AuthenticatedRequest, res) => {
+      const session = req.authSession!;
+      try {
+        const body = req.body ?? {};
+        const profile = await updateUserProfile(
+          session.playerId,
+          session.isTelegramVerified,
+          {
+            displayName: body.displayName,
+            username: body.username,
+            bio: body.bio,
+            avatarUrl: body.avatarUrl,
+          },
+        );
+        res.json({ profile });
+      } catch (err) {
+        res.status(400).json({
+          error:
+            err instanceof Error ? err.message : 'Не удалось обновить профиль',
+        });
       }
-      res.json({ status: result.status });
-    } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'Не удалось обработать заявку',
-      });
-    }
-  });
+    },
+  );
 
-  app.delete('/api/friends/:friendId', requireAuthMiddleware, (req: AuthenticatedRequest, res) => {
-    const session = req.authSession!;
-    const friendId = String(req.params.friendId ?? '').trim();
-    if (!friendId) {
-      res.status(400).json({ error: 'Не указан идентификатор друга' });
-      return;
-    }
-    removeFriend(session.playerId, friendId);
-    res.json({ ok: true });
-  });
+  app.get(
+    '/api/leaderboard',
+    requireAuthMiddleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const session = req.authSession!;
+        const rawCat = String(req.query.category ?? 'global');
+        const category: LeaderboardCategory =
+          rawCat === 'friends' || rawCat === 'weekly' ? rawCat : 'global';
+        const data = await getLeaderboardByCategory(
+          category,
+          session.playerId,
+          isPlayerOnline,
+          100,
+        );
+        res.json(data);
+      } catch (err) {
+        console.error('Leaderboard error:', err);
+        res.status(500).json({ error: 'Не удалось загрузить таблицу лидеров' });
+      }
+    },
+  );
 
-  app.get('/api/notifications', requireAuthMiddleware, (req: AuthenticatedRequest, res) => {
-    const session = req.authSession!;
-    res.json({
-      notifications: getNotifications(session.playerId, 30),
-      unreadCount: getUnreadNotificationsCount(session.playerId),
-    });
-  });
+  app.get(
+    '/api/profile/history',
+    requireAuthMiddleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const session = req.authSession!;
+        res.json({ history: await getPlayerMatchHistory(session.playerId, 30) });
+      } catch (err) {
+        console.error('History error:', err);
+        res.status(500).json({ error: 'Не удалось загрузить историю матчей' });
+      }
+    },
+  );
 
-  app.post('/api/notifications/read', requireAuthMiddleware, (req: AuthenticatedRequest, res) => {
-    const session = req.authSession!;
-    const id = typeof req.body?.id === 'string' ? req.body.id : undefined;
-    markNotificationsRead(session.playerId, id);
-    res.json({
-      unreadCount: getUnreadNotificationsCount(session.playerId),
-    });
-  });
+  app.get(
+    '/api/friends',
+    requireAuthMiddleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const session = req.authSession!;
+        const [friends, reqs] = await Promise.all([
+          getFriendsList(session.playerId, isPlayerOnline),
+          getFriendRequests(session.playerId),
+        ]);
+        res.json({
+          friends,
+          incomingRequests: reqs.incoming,
+          outgoingRequests: reqs.outgoing,
+        });
+      } catch (err) {
+        console.error('Friends list error:', err);
+        res.status(500).json({ error: 'Не удалось загрузить список друзей' });
+      }
+    },
+  );
+
+  app.get(
+    '/api/players/search',
+    requireAuthMiddleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const session = req.authSession!;
+        const q = typeof req.query.q === 'string' ? req.query.q : '';
+        const results = await searchPlayers(
+          q,
+          session.playerId,
+          isPlayerOnline,
+        );
+        res.json({ results });
+      } catch (err) {
+        console.error('Player search error:', err);
+        res.status(500).json({ error: 'Ошибка поиска игроков' });
+      }
+    },
+  );
+
+  app.post(
+    '/api/friends/request',
+    requireAuthMiddleware,
+    async (req: AuthenticatedRequest, res) => {
+      const session = req.authSession!;
+      const targetPlayerId =
+        typeof req.body?.targetPlayerId === 'string'
+          ? req.body.targetPlayerId.trim()
+          : '';
+      if (!targetPlayerId) {
+        res.status(400).json({ error: 'Не указан игрок для заявки' });
+        return;
+      }
+      try {
+        const { request, notification } = await sendFriendRequest(
+          session.playerId,
+          targetPlayerId,
+        );
+        pushNotificationToPlayer(targetPlayerId, notification);
+        res.json({ request });
+      } catch (err) {
+        res.status(400).json({
+          error:
+            err instanceof Error ? err.message : 'Не удалось отправить заявку',
+        });
+      }
+    },
+  );
+
+  app.post(
+    '/api/friends/respond',
+    requireAuthMiddleware,
+    async (req: AuthenticatedRequest, res) => {
+      const session = req.authSession!;
+      const requestId =
+        typeof req.body?.requestId === 'string'
+          ? req.body.requestId.trim()
+          : '';
+      const accept = Boolean(req.body?.accept);
+      if (!requestId) {
+        res.status(400).json({ error: 'Не указан идентификатор заявки' });
+        return;
+      }
+      try {
+        const result = await respondToFriendRequest(
+          requestId,
+          session.playerId,
+          accept,
+        );
+        if (result.notification) {
+          pushNotificationToPlayer(result.fromPlayerId, result.notification);
+        }
+        res.json({ status: result.status });
+      } catch (err) {
+        res.status(400).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Не удалось обработать заявку',
+        });
+      }
+    },
+  );
+
+  app.delete(
+    '/api/friends/:friendId',
+    requireAuthMiddleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const session = req.authSession!;
+        const friendId = String(req.params.friendId ?? '').trim();
+        if (!friendId) {
+          res.status(400).json({ error: 'Не указан идентификатор друга' });
+          return;
+        }
+        await removeFriend(session.playerId, friendId);
+        res.json({ ok: true });
+      } catch (err) {
+        console.error('Remove friend error:', err);
+        res.status(500).json({ error: 'Не удалось удалить друга' });
+      }
+    },
+  );
+
+  app.get(
+    '/api/notifications',
+    requireAuthMiddleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const session = req.authSession!;
+        const [notifications, unreadCount] = await Promise.all([
+          getNotifications(session.playerId, 30),
+          getUnreadNotificationsCount(session.playerId),
+        ]);
+        res.json({ notifications, unreadCount });
+      } catch (err) {
+        console.error('Notifications error:', err);
+        res.status(500).json({ error: 'Не удалось загрузить уведомления' });
+      }
+    },
+  );
+
+  app.post(
+    '/api/notifications/read',
+    requireAuthMiddleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const session = req.authSession!;
+        const id = typeof req.body?.id === 'string' ? req.body.id : undefined;
+        await markNotificationsRead(session.playerId, id);
+        res.json({
+          unreadCount: await getUnreadNotificationsCount(session.playerId),
+        });
+      } catch (err) {
+        console.error('Mark notifications read error:', err);
+        res.status(500).json({ error: 'Не удалось обновить уведомления' });
+      }
+    },
+  );
 
   // 3. Server-Verified Checkers Bot Endpoints (gated by mandatory subscription)
-  app.post('/api/bot/start', requireAuthMiddleware, (req: AuthenticatedRequest, res) => {
-    const session = req.authSession!;
-    if (!isPlayerSubscriptionSatisfied(session.playerId)) {
-      res.status(403).json({
-        error: 'Для начала игры подпишитесь на обязательные Telegram-каналы',
-      });
-      return;
-    }
-    const difficulty: CheckersDifficulty =
-      req.body?.difficulty === 'easy' ? 'easy' : 'medium';
-    const match = startBotMatchSession(session.playerId, difficulty);
-    res.json({
-      sessionId: match.sessionId,
-      board: match.board,
-      currentTurn: match.currentTurn,
-      difficulty: match.difficulty,
-    });
-  });
+  app.post(
+    '/api/bot/start',
+    requireAuthMiddleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const session = req.authSession!;
+        if (!(await isPlayerSubscriptionSatisfied(session.playerId))) {
+          res.status(403).json({
+            error:
+              'Для начала игры подпишитесь на обязательные Telegram-каналы',
+          });
+          return;
+        }
+        const difficulty: CheckersDifficulty =
+          req.body?.difficulty === 'easy' ? 'easy' : 'medium';
+        const match = await startBotMatchSession(session.playerId, difficulty);
+        res.json({
+          sessionId: match.sessionId,
+          board: match.board,
+          currentTurn: match.currentTurn,
+          difficulty: match.difficulty,
+        });
+      } catch (err) {
+        console.error('Bot start error:', err);
+        res.status(500).json({ error: 'Не удалось запустить игру с ботом' });
+      }
+    },
+  );
 
-  app.post('/api/bot/move', requireAuthMiddleware, (req: AuthenticatedRequest, res) => {
-    const session = req.authSession!;
-    const { sessionId, from, to } = req.body ?? {};
-    if (
-      typeof sessionId !== 'string' ||
-      !from ||
-      typeof from.row !== 'number' ||
-      typeof from.col !== 'number' ||
-      !to ||
-      typeof to.row !== 'number' ||
-      typeof to.col !== 'number'
-    ) {
-      res.status(400).json({ error: 'Некорректные данные хода' });
-      return;
-    }
+  app.post(
+    '/api/bot/move',
+    requireAuthMiddleware,
+    async (req: AuthenticatedRequest, res) => {
+      const session = req.authSession!;
+      const { sessionId, from, to } = req.body ?? {};
+      if (
+        typeof sessionId !== 'string' ||
+        !from ||
+        typeof from.row !== 'number' ||
+        typeof from.col !== 'number' ||
+        !to ||
+        typeof to.row !== 'number' ||
+        typeof to.col !== 'number'
+      ) {
+        res.status(400).json({ error: 'Некорректные данные хода' });
+        return;
+      }
 
-    try {
-      const result = submitBotPlayerMove(sessionId, session.playerId, from, to);
-      const profile = getUserById(session.playerId, session.isTelegramVerified);
-      res.json({
-        board: result.session.board,
-        currentTurn: result.session.currentTurn,
-        mustContinueFrom: result.session.mustContinueFrom,
-        moveCount: result.session.moveCount,
-        capturedByWhite: result.session.capturedByWhite,
-        capturedByBlack: result.session.capturedByBlack,
-        kingsPromoted: result.session.kingsPromoted,
-        moveHistory: result.session.moveHistory,
-        finished: result.session.finished,
-        winner: result.session.winner,
-        winReason: result.session.winReason,
-        aiSteps: result.aiSteps,
-        profile,
-        history: result.session.finished
-          ? getPlayerMatchHistory(session.playerId, 25)
-          : undefined,
-      });
-    } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'Ход отклонён сервером',
-      });
-    }
-  });
+      try {
+        const result = await submitBotPlayerMove(
+          sessionId,
+          session.playerId,
+          from,
+          to,
+        );
+        const [profile, history] = await Promise.all([
+          getUserById(session.playerId, session.isTelegramVerified),
+          result.session.finished
+            ? getPlayerMatchHistory(session.playerId, 25)
+            : Promise.resolve(undefined),
+        ]);
+        res.json({
+          board: result.session.board,
+          currentTurn: result.session.currentTurn,
+          mustContinueFrom: result.session.mustContinueFrom,
+          moveCount: result.session.moveCount,
+          capturedByWhite: result.session.capturedByWhite,
+          capturedByBlack: result.session.capturedByBlack,
+          kingsPromoted: result.session.kingsPromoted,
+          moveHistory: result.session.moveHistory,
+          finished: result.session.finished,
+          winner: result.session.winner,
+          winReason: result.session.winReason,
+          aiSteps: result.aiSteps,
+          profile,
+          history,
+        });
+      } catch (err) {
+        res.status(400).json({
+          error:
+            err instanceof Error ? err.message : 'Ход отклонён сервером',
+        });
+      }
+    },
+  );
 
-  app.post('/api/bot/resign', requireAuthMiddleware, (req: AuthenticatedRequest, res) => {
-    const session = req.authSession!;
-    const sessionId = req.body?.sessionId;
-    if (typeof sessionId !== 'string') {
-      res.status(400).json({ error: 'Не указан идентификатор партии' });
-      return;
-    }
-    try {
-      const result = resignBotMatchSession(sessionId, session.playerId);
-      const profile = getUserById(session.playerId, session.isTelegramVerified);
-      res.json({
-        winner: result.winner,
-        winReason: result.winReason,
-        profile,
-        history: getPlayerMatchHistory(session.playerId, 25),
-      });
-    } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'Не удалось завершить партию',
-      });
-    }
-  });
+  app.post(
+    '/api/bot/resign',
+    requireAuthMiddleware,
+    async (req: AuthenticatedRequest, res) => {
+      const session = req.authSession!;
+      const sessionId = req.body?.sessionId;
+      if (typeof sessionId !== 'string') {
+        res.status(400).json({ error: 'Не указан идентификатор партии' });
+        return;
+      }
+      try {
+        const result = await resignBotMatchSession(sessionId, session.playerId);
+        const [profile, history] = await Promise.all([
+          getUserById(session.playerId, session.isTelegramVerified),
+          getPlayerMatchHistory(session.playerId, 25),
+        ]);
+        res.json({
+          winner: result.winner,
+          winReason: result.winReason,
+          profile,
+          history,
+        });
+      } catch (err) {
+        res.status(400).json({
+          error:
+            err instanceof Error ? err.message : 'Не удалось завершить партию',
+        });
+      }
+    },
+  );
 
   // 4. Mount Vite dev middlewares or production static bundle
   if (!IS_PROD) {
@@ -753,8 +998,17 @@ async function bootstrapServer() {
       // Ignore abrupt client TCP resets on mobile networks
     });
 
-    const reqUrl = new URL(request.url ?? '/', `http://${request.headers.host || 'localhost'}`);
+    const reqUrl = new URL(
+      request.url ?? '/',
+      `http://${request.headers.host || 'localhost'}`,
+    );
     if (reqUrl.pathname !== '/ws') {
+      socket.destroy();
+      return;
+    }
+
+    if (!isDatabaseConfigured()) {
+      socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n');
       socket.destroy();
       return;
     }
@@ -769,40 +1023,64 @@ async function bootstrapServer() {
 
     wss.handleUpgrade(request, socket, head, (ws) => {
       wsAlive.set(ws, true);
-      registerPlayerSocket(auth.playerId, ws);
 
-      const activeRoom = getActiveRoomForPlayer(auth.playerId);
-      if (activeRoom && ws.readyState === 1) {
-        try {
-          ws.send(JSON.stringify({ type: 'ROOM_STATE', room: activeRoom }));
-        } catch {
-          // Ignore send during abrupt socket close
-        }
-      }
+      registerPlayerSocket(auth.playerId, ws)
+        .then(() => getActiveRoomForPlayer(auth.playerId))
+        .then((activeRoom) => {
+          if (activeRoom && ws.readyState === 1) {
+            ws.send(JSON.stringify({ type: 'ROOM_STATE', room: activeRoom }));
+          }
+        })
+        .catch((err) => {
+          console.error('WS connection init error:', err);
+        });
 
       ws.on('pong', () => {
         wsAlive.set(ws, true);
       });
 
-      ws.on('message', (data) => {
+      ws.on('message', async (data) => {
         wsAlive.set(ws, true);
+        let parsed: WsClientMessage;
         try {
-          const parsed = JSON.parse(String(data)) as WsClientMessage;
-          if (!parsed || typeof parsed.type !== 'string') return;
-          handleWsClientMessage(auth.playerId, ws, parsed);
+          parsed = JSON.parse(String(data)) as WsClientMessage;
         } catch {
           if (ws.readyState === 1) {
-            ws.send(JSON.stringify({ type: 'ERROR', message: 'Некорректный формат сообщения' }));
+            ws.send(
+              JSON.stringify({
+                type: 'ERROR',
+                message: 'Некорректный формат сообщения',
+              }),
+            );
+          }
+          return;
+        }
+        if (!parsed || typeof parsed.type !== 'string') return;
+        try {
+          await handleWsClientMessage(auth.playerId, ws, parsed);
+        } catch (err) {
+          console.error('WS message handling error:', err);
+          if (ws.readyState === 1) {
+            ws.send(
+              JSON.stringify({
+                type: 'ERROR',
+                message: 'Ошибка обработки игрового события',
+              }),
+            );
           }
         }
       });
 
       ws.on('error', () => {
-        unregisterPlayerSocket(auth.playerId, ws);
+        unregisterPlayerSocket(auth.playerId, ws).catch((err) => {
+          console.error('WS unregister error:', err);
+        });
       });
 
       ws.on('close', () => {
-        unregisterPlayerSocket(auth.playerId, ws);
+        unregisterPlayerSocket(auth.playerId, ws).catch((err) => {
+          console.error('WS close unregister error:', err);
+        });
       });
     });
   });

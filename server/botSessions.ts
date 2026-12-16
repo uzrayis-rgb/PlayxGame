@@ -48,12 +48,12 @@ function pruneStaleBotSessions(): void {
   }
 }
 
-export function startBotMatchSession(
+export async function startBotMatchSession(
   playerId: string,
   difficulty: CheckersDifficulty,
-): BotMatchSession {
+): Promise<BotMatchSession> {
   pruneStaleBotSessions();
-  const user = getUserById(playerId);
+  const user = await getUserById(playerId);
   const initial = createInitialBoard();
   const now = Date.now();
 
@@ -85,7 +85,7 @@ export function startBotMatchSession(
   return session;
 }
 
-function recordCompletedBotMatch(session: BotMatchSession): void {
+async function recordCompletedBotMatch(session: BotMatchSession): Promise<void> {
   if (!session.winner || !session.winReason) return;
   const botId = `bot_${session.difficulty}`;
   const botName =
@@ -93,7 +93,7 @@ function recordCompletedBotMatch(session: BotMatchSession): void {
       ? 'Бот PLAYX (Обычный)'
       : 'Бот PLAYX (Мастер)';
 
-  finalizeMatchInDb({
+  await finalizeMatchInDb({
     matchId: session.sessionId,
     gameId: 'checkers',
     mode: 'bot',
@@ -110,12 +110,12 @@ function recordCompletedBotMatch(session: BotMatchSession): void {
   });
 }
 
-export function submitBotPlayerMove(
+export async function submitBotPlayerMove(
   sessionId: string,
   playerId: string,
   from: Position,
   to: Position,
-): {
+): Promise<{
   session: BotMatchSession;
   aiSteps: Array<{
     from: Position;
@@ -123,7 +123,7 @@ export function submitBotPlayerMove(
     captured: Position | null;
     promoted: boolean;
   }>;
-} {
+}> {
   const session = botSessions.get(sessionId);
   if (!session || session.playerId !== playerId) {
     throw new Error('Игровая сессия с ботом не найдена');
@@ -190,7 +190,7 @@ export function submitBotPlayerMove(
     session.finished = true;
     session.winner = outcome.winner;
     session.winReason = outcome.winReason;
-    recordCompletedBotMatch(session);
+    await recordCompletedBotMatch(session);
     botSessions.delete(sessionId);
     return { session, aiSteps: [] };
   }
@@ -213,7 +213,7 @@ export function submitBotPlayerMove(
     session.finished = true;
     session.winner = 'white';
     session.winReason = 'У бота не осталось допустимых ходов';
-    recordCompletedBotMatch(session);
+    await recordCompletedBotMatch(session);
     botSessions.delete(sessionId);
     return { session, aiSteps };
   }
@@ -256,7 +256,7 @@ export function submitBotPlayerMove(
       session.finished = true;
       session.winner = aiOutcome.winner;
       session.winReason = aiOutcome.winReason;
-      recordCompletedBotMatch(session);
+      await recordCompletedBotMatch(session);
       botSessions.delete(sessionId);
       return { session, aiSteps };
     }
@@ -269,10 +269,10 @@ export function submitBotPlayerMove(
   return { session, aiSteps };
 }
 
-export function resignBotMatchSession(
+export async function resignBotMatchSession(
   sessionId: string,
   playerId: string,
-): BotMatchSession {
+): Promise<BotMatchSession> {
   const session = botSessions.get(sessionId);
   if (!session || session.playerId !== playerId) {
     throw new Error('Игровая сессия с ботом не найдена');
@@ -281,7 +281,7 @@ export function resignBotMatchSession(
     session.finished = true;
     session.winner = 'black';
     session.winReason = `${session.playerName} сдался`;
-    recordCompletedBotMatch(session);
+    await recordCompletedBotMatch(session);
   }
   botSessions.delete(sessionId);
   return session;
