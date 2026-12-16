@@ -10,6 +10,7 @@ import type {
   MatchRecord,
   OnlineCheckersRoomState,
   PlayerSearchResult,
+  ReferralCompetitionData,
   SubscriptionStatus,
   UserProfile,
   WsClientMessage,
@@ -51,6 +52,7 @@ export interface PlatformSessionState {
   leaderboardByCategory: Partial<Record<LeaderboardCategory, LeaderboardResponse>>;
   leaderboardLoading: boolean;
   leaderboardError: string | null;
+  referralCompetition: ReferralCompetitionData | null;
 }
 
 export function usePlatformSession() {
@@ -81,6 +83,7 @@ export function usePlatformSession() {
     leaderboardByCategory: {},
     leaderboardLoading: false,
     leaderboardError: null,
+    referralCompetition: null,
   });
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -288,6 +291,10 @@ export function usePlatformSession() {
           typeof data.unreadNotificationsCount === 'number'
             ? data.unreadNotificationsCount
             : prev.unreadNotificationsCount,
+        referralCompetition:
+          data.referralCompetition !== undefined
+            ? data.referralCompetition
+            : prev.referralCompetition,
       }));
     } catch {
       // Ignore network hiccup
@@ -342,6 +349,10 @@ export function usePlatformSession() {
           typeof data.unreadNotificationsCount === 'number'
             ? data.unreadNotificationsCount
             : prev.unreadNotificationsCount,
+        referralCompetition:
+          data.referralCompetition !== undefined
+            ? data.referralCompetition
+            : prev.referralCompetition,
       }));
       return data.token as string;
     } catch {
@@ -1165,6 +1176,26 @@ export function usePlatformSession() {
     }
   }, []);
 
+  const refreshReferralCompetition = useCallback(async (): Promise<void> => {
+    const token = tokenRef.current;
+    if (!token) return;
+    try {
+      const res = await fetch('/api/referral-competition', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data.referralCompetition) {
+        setState((prev) => ({
+          ...prev,
+          referralCompetition: data.referralCompetition,
+        }));
+      }
+    } catch {
+      // Ignore transient refresh errors
+    }
+  }, []);
+
   const markWelcomeSeen = useCallback(async (): Promise<void> => {
     const token = tokenRef.current;
     setState((prev) => ({
@@ -1232,6 +1263,7 @@ export function usePlatformSession() {
     ...state,
     clearRoomError,
     verifySubscription,
+    refreshReferralCompetition,
     markWelcomeSeen,
     joinRandomMatchmaking,
     leaveMatchmaking,

@@ -14,7 +14,10 @@ import type {
   LeaderboardResponse,
   MatchRecord,
   PlayerSearchResult,
+  ReferralCompetitionData,
   ReferralInvitePreview,
+  ReferralLeaderEntry,
+  ReferralPrizesConfig,
   ReferralStats,
   UserProfile,
 } from '../src/shared/types.ts';
@@ -304,6 +307,14 @@ export async function initDatabase(): Promise<void> {
         created_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS playx_referral_prizes (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        first_prize TEXT NOT NULL DEFAULT '',
+        second_prize TEXT NOT NULL DEFAULT '',
+        third_prize TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+      );
+
       CREATE INDEX IF NOT EXISTS idx_playx_users_rating ON playx_users (rating DESC, wins DESC);
       CREATE INDEX IF NOT EXISTS idx_playx_users_username_lower ON playx_users (LOWER(username));
       CREATE INDEX IF NOT EXISTS idx_playx_matches_players ON playx_matches (white_player_id, black_player_id, created_at DESC);
@@ -335,6 +346,14 @@ export async function initDatabase(): Promise<void> {
     await db.query(
       `INSERT INTO playx_subscription_settings (id, enabled, required_count, updated_at)
        VALUES (1, 1, 1, $1)
+       ON CONFLICT (id) DO NOTHING`,
+      [seedNow],
+    );
+
+    // Ensure empty referral prizes row exists without any predefined prizes or overwriting admin values
+    await db.query(
+      `INSERT INTO playx_referral_prizes (id, first_prize, second_prize, third_prize, updated_at)
+       VALUES (1, '', '', '', $1)
        ON CONFLICT (id) DO NOTHING`,
       [seedNow],
     );
@@ -576,6 +595,132 @@ export async function getReferralStats(playerId: string): Promise<ReferralStats>
     verifiedInvited: Number(countsRes.rows[0]?.verified_cnt ?? 0),
     recentInvites,
   };
+}
+
+function sanitizePrizeDescription(raw: unknown, placeLabel: string): string {
+  if (raw === undefined || raw === null) return '';
+  if (typeof raw !== 'string') {
+    throw new Error(`Некорректное описание приза для ${placeLabel}`);
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length > 240) {
+    throw new Error(`Описание приза для ${placeLabel} не должно превышать 240 символов`);
+  }
+  return trimmed;
+}
+
+export async function getReferralPrizes(): Promise<ReferralPrizesConfig> {
+  const { rows } = await getPool().query<{
+    first_prize: string;
+    second_prize: string;
+    third_prize: string;
+    updated_at: string;
+  }>(
+    `SELECT first_prize, second_prize, third_prize, updated_at
+     FROM playx_referral_prizes
+     WHERE id = 1
+     LIMIT 1`,
+  );
+
+  const row = rows[0];
+  if (!row) {
+    return {
+      firstPrize: '',
+      secondPrize: '',
+      thirdPrize: '',
+      updatedAt: null,
+    };
+  }
+
+  return {
+    firstPrize: row.first_prize ?? '',
+    secondPrize: row.second_prize ?? '',
+    thirdPrize: row.third_prize ?? '',
+    updatedAt: row.updated_at ?? null,
+  };
+}
+
+export async function updateReferralPrizes(input: {
+  firstPrize: unknown;
+  secondPrize: unknown;
+  thirdPrize: unknown;
+}): Promise<ReferralPrizesConfig> {
+  const firstPrize = sanitizePrizeDescription(input.firstPrize, '1-го места');
+  const secondPrize = sanitizePrizeDescription(input.secondPrize, '2-го места');
+  const thirdPrize = sanitizePrizeDescription(input.thirdPrize, '3-го места');
+  const now = new Date().toISOString();
+
+  await getPool().query(
+    `INSERT INTO playx_referral_prizes (id, first_prize, second_prize, third_prize, updated_at)
+     VALUES (1, $1, $2, $3, $4)
+     ON CONFLICT (id) DO UPDATE SET
+       first_prize = EXCLUDED.first_prize,
+       second_prize = EXCLUDED.second_prize,
+       third_prize = EXCLUDED.third_prize,
+       updated_at = EXCLUDED.updated_at`,
+    [firstPrize, secondPrize, thirdPrize, now],
+  );
+
+  return {
+    firstPrize,
+    secondPrize,
+    thirdPrize,
+    updatedAt: now,
+  };
+}
+
+export async function getReferralCompetitionLeaders(
+  limit = 10,
+): Promise<ReferralLeaderEntry[]> {
+  const db = getPool();
+  const safeLimit = Math.max(1, Math.min(50, Math.trunc(limit)));
+  const { rows } = await db.query<{
+    player_id: string;
+    display_name: string;
+    username: string;
+    avatar_url: string | null;
+    invited_count: string | number;
+  }>(
+    `SELECT
+       referrer.player_id,
+       referrer.display_name,
+       referrer.username,
+       referrer.avatar_url,
+       COUNT(r.id) AS invited_count
+     FROM playx_referrals r
+     JOIN playx_users referrer ON referrer.player_id = r.referrer_player_id
+     JOIN playx_users referred ON referred.player_id = r.referred_player_id
+     WHERE referrer.is_telegram_verified = 1
+       AND referrer.is_bot = 0
+       AND referrer.telegram_id IS NOT NULL
+       AND referrer.telegram_id > 0
+       AND referrer.player_id LIKE 'tg\\_%' ESCAPE '\\'
+       AND referrer.player_id NOT LIKE 'bot\\_%' ESCAPE '\\'
+       AND referrer.player_id NOT LIKE 'guest\\_%' ESCAPE '\\'
+       AND referred.is_bot = 0
+     GROUP BY referrer.player_id, referrer.display_name, referrer.username, referrer.avatar_url
+     HAVING COUNT(r.id) > 0
+     ORDER BY COUNT(r.id) DESC, MAX(r.created_at) ASC
+     LIMIT $1`,
+    [safeLimit],
+  );
+
+  return rows.map((row, idx) => ({
+    rank: idx + 1,
+    playerId: row.player_id,
+    displayName: row.display_name,
+    username: row.username,
+    avatarUrl: row.avatar_url,
+    invitedCount: Number(row.invited_count ?? 0),
+  }));
+}
+
+export async function getReferralCompetitionData(): Promise<ReferralCompetitionData> {
+  const [prizes, leaders] = await Promise.all([
+    getReferralPrizes(),
+    getReferralCompetitionLeaders(10),
+  ]);
+  return { prizes, leaders };
 }
 
 async function rowToUserProfile(

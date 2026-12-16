@@ -332,6 +332,7 @@ export default function App() {
       {activeTab === 'friends' && (
         <FriendsView
           profile={session.profile}
+          referralCompetition={session.referralCompetition}
           friends={session.friends}
           incomingRequests={session.incomingRequests}
           outgoingRequests={session.outgoingRequests}
@@ -350,6 +351,7 @@ export default function App() {
       {activeTab === 'profile' && session.profile && (
         <ProfileView
           profile={session.profile}
+          referralCompetition={session.referralCompetition}
           history={session.history}
           openEditInitially={openEditProfileSignal}
           onClearOpenEditInitially={() => setOpenEditProfileSignal(false)}
@@ -432,7 +434,12 @@ export default function App() {
         open={adminModalOpen}
         sessionToken={session.token}
         onClose={() => setAdminModalOpen(false)}
-        onConfigChanged={session.verifySubscription}
+        onConfigChanged={async () => {
+          await Promise.all([
+            session.verifySubscription(),
+            session.refreshReferralCompetition(),
+          ]);
+        }}
       />
 
       <WelcomeModal

@@ -19,9 +19,11 @@ import type {
   FriendInfo,
   FriendRequestInfo,
   PlayerSearchResult,
+  ReferralCompetitionData,
   UserProfile,
 } from '../shared/types';
 import { PlayerAvatar } from './PlayerAvatar';
+import { ReferralCompetitionCard } from './ReferralCompetitionCard';
 import {
   shareTelegramReferralLink,
   triggerHaptic,
@@ -29,6 +31,7 @@ import {
 
 interface FriendsViewProps {
   profile: UserProfile | null;
+  referralCompetition: ReferralCompetitionData | null;
   friends: FriendInfo[];
   incomingRequests: FriendRequestInfo[];
   outgoingRequests: FriendRequestInfo[];
@@ -45,6 +48,7 @@ interface FriendsViewProps {
 
 export function FriendsView({
   profile,
+  referralCompetition,
   friends,
   incomingRequests,
   outgoingRequests,
@@ -367,6 +371,12 @@ export function FriendsView({
           </div>
         </section>
       )}
+
+      {/* Referral Competition & Admin Prizes */}
+      <ReferralCompetitionCard
+        competition={referralCompetition}
+        currentPlayerId={profile?.playerId}
+      />
 
       {/* Search Bar */}
       <section aria-label="Поиск игроков" className="rounded-2xl border border-white/10 bg-[#12131a] p-4">

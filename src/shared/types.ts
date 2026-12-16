@@ -41,6 +41,27 @@ export interface ReferralStats {
   recentInvites: ReferralInvitePreview[];
 }
 
+export interface ReferralPrizesConfig {
+  firstPrize: string;
+  secondPrize: string;
+  thirdPrize: string;
+  updatedAt: string | null;
+}
+
+export interface ReferralLeaderEntry {
+  rank: number;
+  playerId: string;
+  displayName: string;
+  username: string;
+  avatarUrl: string | null;
+  invitedCount: number;
+}
+
+export interface ReferralCompetitionData {
+  prizes: ReferralPrizesConfig;
+  leaders: ReferralLeaderEntry[];
+}
+
 export interface UserProfile {
   playerId: string;
   publicId: string;

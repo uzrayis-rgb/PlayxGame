@@ -170,7 +170,7 @@ export function SettingsModal({
             className="flex min-h-[46px] w-full items-center justify-center gap-2 rounded-2xl border border-emerald-500/35 bg-emerald-500/12 px-4 text-xs font-bold text-emerald-200 transition-colors hover:bg-emerald-500/22 active:scale-[0.98]"
           >
             <Shield className="h-4 w-4" />
-            <span>Панель администратора (каналы)</span>
+            <span>Панель администратора (каналы и призы)</span>
           </button>
         </div>
       </div>

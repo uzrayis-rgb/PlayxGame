@@ -14,8 +14,13 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import type { MatchRecord, UserProfile } from '../shared/types';
+import type {
+  MatchRecord,
+  ReferralCompetitionData,
+  UserProfile,
+} from '../shared/types';
 import { AVATAR_PRESETS, PlayerAvatar } from './PlayerAvatar';
+import { ReferralCompetitionCard } from './ReferralCompetitionCard';
 import {
   shareTelegramReferralLink,
   triggerHaptic,
@@ -23,6 +28,7 @@ import {
 
 interface ProfileViewProps {
   profile: UserProfile;
+  referralCompetition: ReferralCompetitionData | null;
   history: MatchRecord[];
   openEditInitially?: boolean;
   onClearOpenEditInitially?: () => void;
@@ -46,6 +52,7 @@ function formatMovesLabel(n: number): string {
 
 export function ProfileView({
   profile,
+  referralCompetition,
   history,
   openEditInitially = false,
   onClearOpenEditInitially,
@@ -447,6 +454,12 @@ export function ProfileView({
           </p>
         )}
       </section>
+
+      {/* Referral Competition & Prizes */}
+      <ReferralCompetitionCard
+        competition={referralCompetition}
+        currentPlayerId={profile.playerId}
+      />
 
       {/* Achievements */}
       <section className="rounded-2xl border border-white/10 bg-[#12131a] p-5 sm:p-6">

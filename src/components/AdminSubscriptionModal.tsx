@@ -9,12 +9,14 @@ import {
   Shield,
   ShieldAlert,
   Trash2,
+  Trophy,
   X,
 } from 'lucide-react';
 import type {
   AdminChannelCheckResult,
   AdminChannelConfig,
   AdminSubscriptionConfig,
+  ReferralPrizesConfig,
 } from '../shared/types';
 import { triggerHaptic } from '../services/telegram';
 
@@ -83,6 +85,12 @@ export function AdminSubscriptionModal({
   } | null>(null);
   const [checkingBot, setCheckingBot] = useState(false);
 
+  // Manual referral competition prizes
+  const [firstPrizeInput, setFirstPrizeInput] = useState('');
+  const [secondPrizeInput, setSecondPrizeInput] = useState('');
+  const [thirdPrizeInput, setThirdPrizeInput] = useState('');
+  const [savingPrizes, setSavingPrizes] = useState(false);
+
   const buildAdminHeaders = useCallback(
     (overrideToken?: string | null) => {
       const headers: Record<string, string> = {
@@ -105,11 +113,14 @@ export function AdminSubscriptionModal({
       setLoadingConfig(true);
       setActionError(null);
       try {
-        const res = await fetch('/api/admin/subscription', {
-          headers: buildAdminHeaders(overrideToken),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
+        const headers = buildAdminHeaders(overrideToken);
+        const [subRes, prizesRes] = await Promise.all([
+          fetch('/api/admin/subscription', { headers }),
+          fetch('/api/admin/referral-prizes', { headers }),
+        ]);
+
+        const data = await subRes.json().catch(() => ({}));
+        if (!subRes.ok) {
           throw new Error(data.error || 'Не удалось загрузить конфигурацию');
         }
         const loaded = data.config as AdminSubscriptionConfig;
@@ -125,6 +136,14 @@ export function AdminSubscriptionModal({
           setPrimaryTitle('');
           setPrimaryUrl('');
           setPrimaryLogoUrl(null);
+        }
+
+        if (prizesRes.ok) {
+          const prizesData = await prizesRes.json().catch(() => ({}));
+          const prizes = prizesData.prizes as ReferralPrizesConfig | undefined;
+          setFirstPrizeInput(prizes?.firstPrize ?? '');
+          setSecondPrizeInput(prizes?.secondPrize ?? '');
+          setThirdPrizeInput(prizes?.thirdPrize ?? '');
         }
       } catch (err) {
         setActionError(
@@ -459,6 +478,43 @@ export function AdminSubscriptionModal({
     }
   };
 
+  const handleSavePrizes = async (e: React.FormEvent) => {
+    e.preventDefault();
+    triggerHaptic('move');
+    setSavingPrizes(true);
+    setActionError(null);
+    setActionSuccess(null);
+    try {
+      const res = await fetch('/api/admin/referral-prizes', {
+        method: 'PUT',
+        headers: buildAdminHeaders(),
+        body: JSON.stringify({
+          firstPrize: firstPrizeInput,
+          secondPrize: secondPrizeInput,
+          thirdPrize: thirdPrizeInput,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Не удалось сохранить призы конкурса');
+      }
+      const saved = data.prizes as ReferralPrizesConfig;
+      setFirstPrizeInput(saved.firstPrize);
+      setSecondPrizeInput(saved.secondPrize);
+      setThirdPrizeInput(saved.thirdPrize);
+      setActionSuccess(
+        'Призы реферального конкурса сохранены в базе данных и обновлены для всех игроков.',
+      );
+      await onConfigChanged();
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Ошибка сохранения призов конкурса',
+      );
+    } finally {
+      setSavingPrizes(false);
+    }
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-end justify-center bg-black/80 p-0 backdrop-blur-sm sm:items-center sm:p-4"
@@ -481,10 +537,10 @@ export function AdminSubscriptionModal({
                 id="admin-sub-modal-title"
                 className="font-display text-lg font-bold text-white"
               >
-                Администрирование подписки
+                Панель администратора
               </h2>
               <p className="text-[11px] text-slate-400">
-                Управление обязательными Telegram-каналами
+                Управление обязательными каналами и призами конкурса
               </p>
             </div>
           </div>
@@ -724,6 +780,94 @@ export function AdminSubscriptionModal({
                   ))}
                 </div>
               )}
+
+              {/* Referral Competition Prizes Management */}
+              <form
+                onSubmit={handleSavePrizes}
+                className="space-y-3 rounded-2xl border border-amber-500/35 bg-[#17161e] p-4"
+              >
+                <div className="flex items-start gap-2.5">
+                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-amber-500/15 text-amber-300">
+                    <Trophy className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <h3 className="font-display text-sm font-bold text-amber-300">
+                      Призы реферального конкурса
+                    </h3>
+                    <p className="mt-0.5 text-[11px] text-slate-400">
+                      Укажите вручную описание приза для каждого призового места. Текст увидят все игроки в разделе конкурса приглашений.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="space-y-2.5">
+                  <div>
+                    <label
+                      htmlFor="admin-first-prize-input"
+                      className="mb-1 block text-[11px] font-semibold text-amber-200"
+                    >
+                      🥇 1-е место — приз
+                    </label>
+                    <input
+                      id="admin-first-prize-input"
+                      type="text"
+                      maxLength={240}
+                      value={firstPrizeInput}
+                      onChange={(e) => setFirstPrizeInput(e.target.value)}
+                      placeholder="Введите описание приза за 1-е место"
+                      className="min-h-[42px] w-full rounded-xl border border-white/10 bg-[#0b0c11] px-3 text-xs text-white focus:border-amber-500 focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="admin-second-prize-input"
+                      className="mb-1 block text-[11px] font-semibold text-slate-200"
+                    >
+                      🥈 2-е место — приз
+                    </label>
+                    <input
+                      id="admin-second-prize-input"
+                      type="text"
+                      maxLength={240}
+                      value={secondPrizeInput}
+                      onChange={(e) => setSecondPrizeInput(e.target.value)}
+                      placeholder="Введите описание приза за 2-е место"
+                      className="min-h-[42px] w-full rounded-xl border border-white/10 bg-[#0b0c11] px-3 text-xs text-white focus:border-amber-500 focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="admin-third-prize-input"
+                      className="mb-1 block text-[11px] font-semibold text-orange-200"
+                    >
+                      🥉 3-е место — приз
+                    </label>
+                    <input
+                      id="admin-third-prize-input"
+                      type="text"
+                      maxLength={240}
+                      value={thirdPrizeInput}
+                      onChange={(e) => setThirdPrizeInput(e.target.value)}
+                      placeholder="Введите описание приза за 3-е место"
+                      className="min-h-[42px] w-full rounded-xl border border-white/10 bg-[#0b0c11] px-3 text-xs text-white focus:border-amber-500 focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={savingPrizes || busyAction}
+                  className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-amber-500 text-xs font-extrabold text-slate-950 transition-colors hover:bg-amber-400 disabled:opacity-50"
+                >
+                  {savingPrizes ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <span>Сохранить призы</span>
+                  )}
+                </button>
+              </form>
 
               {/* Primary Mandatory Channel Replace & Save */}
               <form

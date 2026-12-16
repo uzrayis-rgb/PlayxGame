@@ -36,6 +36,8 @@ import {
   getNotifications,
   getPendingIncomingCount,
   getPlayerMatchHistory,
+  getReferralCompetitionData,
+  getReferralPrizes,
   getSubscriptionConfig,
   getTopLeaderboard,
   getUnreadNotificationsCount,
@@ -51,6 +53,7 @@ import {
   saveChannelLogoBinary,
   searchPlayers,
   sendFriendRequest,
+  updateReferralPrizes,
   updateSubscriptionChannel,
   updateSubscriptionSettings,
   updateUserProfile,
@@ -281,6 +284,7 @@ async function bootstrapServer() {
         friendIds,
         pendingRequestsCount,
         unreadNotificationsCount,
+        referralCompetition,
       ] = await Promise.all([
         evaluatePlayerSubscription({
           playerId: profile.playerId,
@@ -293,6 +297,7 @@ async function bootstrapServer() {
         getFriendIds(profile.playerId),
         getPendingIncomingCount(profile.playerId),
         getUnreadNotificationsCount(profile.playerId),
+        getReferralCompetitionData(),
       ]);
 
       const pendingGameInvite =
@@ -312,6 +317,7 @@ async function bootstrapServer() {
         friendsCount: friendIds.length,
         pendingRequestsCount,
         unreadNotificationsCount,
+        referralCompetition,
       });
     } catch (err) {
       console.error('Auth error:', err);
@@ -344,6 +350,7 @@ async function bootstrapServer() {
           friendIds,
           pendingRequestsCount,
           unreadNotificationsCount,
+          referralCompetition,
         ] = await Promise.all([
           evaluatePlayerSubscription({
             playerId: profile.playerId,
@@ -356,6 +363,7 @@ async function bootstrapServer() {
           getFriendIds(profile.playerId),
           getPendingIncomingCount(profile.playerId),
           getUnreadNotificationsCount(profile.playerId),
+          getReferralCompetitionData(),
         ]);
 
         const pendingGameInvite =
@@ -374,6 +382,7 @@ async function bootstrapServer() {
           friendsCount: friendIds.length,
           pendingRequestsCount,
           unreadNotificationsCount,
+          referralCompetition,
         });
       } catch (err) {
         console.error('Bootstrap error:', err);
@@ -713,6 +722,58 @@ async function bootstrapServer() {
       } catch (err) {
         console.error('Check bot permissions error:', err);
         res.status(500).json({ error: 'Не удалось проверить права бота' });
+      }
+    },
+  );
+
+  app.get(
+    '/api/admin/referral-prizes',
+    requireAdminMiddleware,
+    async (_req, res) => {
+      try {
+        const prizes = await getReferralPrizes();
+        res.json({ prizes });
+      } catch (err) {
+        console.error('Admin referral prizes get error:', err);
+        res.status(500).json({ error: 'Не удалось загрузить призы конкурса' });
+      }
+    },
+  );
+
+  app.put(
+    '/api/admin/referral-prizes',
+    requireAdminMiddleware,
+    async (req, res) => {
+      try {
+        const prizes = await updateReferralPrizes({
+          firstPrize: req.body?.firstPrize,
+          secondPrize: req.body?.secondPrize,
+          thirdPrize: req.body?.thirdPrize,
+        });
+        res.json({ prizes });
+      } catch (err) {
+        res.status(400).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Не удалось сохранить призы конкурса',
+        });
+      }
+    },
+  );
+
+  app.get(
+    '/api/referral-competition',
+    requireAuthMiddleware,
+    async (_req, res) => {
+      try {
+        const referralCompetition = await getReferralCompetitionData();
+        res.json({ referralCompetition });
+      } catch (err) {
+        console.error('Referral competition get error:', err);
+        res.status(500).json({
+          error: 'Не удалось загрузить данные реферального конкурса',
+        });
       }
     },
   );
