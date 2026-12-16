@@ -1,0 +1,419 @@
+import { useCallback, useEffect, useState } from 'react';
+import { Loader2 } from 'lucide-react';
+import { AdminSubscriptionModal } from './components/AdminSubscriptionModal';
+import { BottomNav, type MainTabId } from './components/BottomNav';
+import { FriendsView } from './components/FriendsView';
+import { GamesView } from './components/GamesView';
+import { HomeScreen } from './components/HomeScreen';
+import { LeaderboardView } from './components/LeaderboardView';
+import { NotificationsModal } from './components/NotificationsModal';
+import { PlayxHeader } from './components/PlayxHeader';
+import { ProfileView } from './components/ProfileView';
+import { SettingsModal } from './components/SettingsModal';
+import { SubscriptionGateScreen } from './components/SubscriptionGateScreen';
+import {
+  CheckersModule,
+  type LocalArenaConfig,
+} from './games/checkers/CheckersModule';
+import { usePlatformSession } from './platform/usePlatformSession';
+import { setAudioEnabled } from './services/sound';
+import {
+  loadHapticsEnabled,
+  loadSoundEnabled,
+  saveHapticsEnabled,
+  saveSoundEnabled,
+} from './services/statsStorage';
+import {
+  initTelegramIntegration,
+  setHapticsEnabled,
+  triggerHaptic,
+  useTelegramBackButton,
+  useTelegramEnvironment,
+} from './services/telegram';
+import type { CheckersDifficulty } from './shared/types';
+
+initTelegramIntegration();
+
+const ONLINE_ARENA_CONFIG: LocalArenaConfig = { kind: 'online' };
+
+export default function App() {
+  useTelegramEnvironment();
+  const session = usePlatformSession();
+
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() =>
+    loadSoundEnabled(),
+  );
+  const [hapticsEnabled, setHapticsEnabledState] = useState<boolean>(() =>
+    loadHapticsEnabled(),
+  );
+
+  const [activeTab, setActiveTab] = useState<MainTabId>('home');
+  const [localArenaConfig, setLocalArenaConfig] =
+    useState<LocalArenaConfig | null>(null);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [adminModalOpen, setAdminModalOpen] = useState(false);
+  const [openEditProfileSignal, setOpenEditProfileSignal] = useState(false);
+
+  useEffect(() => {
+    setAudioEnabled(soundEnabled);
+  }, [soundEnabled]);
+
+  useEffect(() => {
+    setHapticsEnabled(hapticsEnabled);
+  }, [hapticsEnabled]);
+
+  const handleToggleSound = useCallback(() => {
+    setSoundEnabled((prev) => {
+      const next = !prev;
+      saveSoundEnabled(next);
+      setAudioEnabled(next);
+      triggerHaptic('selection');
+      return next;
+    });
+  }, []);
+
+  const handleToggleHaptics = useCallback(() => {
+    setHapticsEnabledState((prev) => {
+      const next = !prev;
+      saveHapticsEnabled(next);
+      setHapticsEnabled(next);
+      if (next) triggerHaptic('selection');
+      return next;
+    });
+  }, []);
+
+  const handleStartLocalOrBot = useCallback(
+    (mode: 'bot' | 'local', difficulty: CheckersDifficulty) => {
+      setLocalArenaConfig(
+        mode === 'bot' ? { kind: 'bot', difficulty } : { kind: 'local' },
+      );
+    },
+    [],
+  );
+
+  const handleExitOnlineToHome = useCallback(() => {
+    session.clearRoomLocally();
+    session.refreshProfileAndHistory();
+    setActiveTab('home');
+  }, [session.clearRoomLocally, session.refreshProfileAndHistory]);
+
+  const handleExitLocalToHome = useCallback(() => {
+    setLocalArenaConfig(null);
+    session.refreshProfileAndHistory();
+  }, [session.refreshProfileAndHistory]);
+
+  const handleSelectTab = useCallback(
+    (tab: MainTabId) => {
+      setActiveTab(tab);
+      if (tab === 'profile') {
+        session.refreshProfileAndHistory();
+      } else if (tab === 'friends') {
+        session.fetchFriends();
+      } else if (tab === 'ranking') {
+        session.fetchLeaderboard('global');
+      }
+    },
+    [
+      session.fetchFriends,
+      session.fetchLeaderboard,
+      session.refreshProfileAndHistory,
+    ],
+  );
+
+  const handleOpenNotifications = useCallback(() => {
+    setNotificationsOpen(true);
+    session.fetchNotifications();
+  }, [session.fetchNotifications]);
+
+  const handleAcceptGameInvite = useCallback(
+    (roomCode: string, notificationId: string) => {
+      session.markNotificationsRead(notificationId);
+      setNotificationsOpen(false);
+      session.joinPrivateRoom(roomCode);
+    },
+    [session.joinPrivateRoom, session.markNotificationsRead],
+  );
+
+  const handleOpenEditProfileFromSettings = useCallback(() => {
+    setActiveTab('profile');
+    setOpenEditProfileSignal(true);
+  }, []);
+
+  const subscriptionBlocked = Boolean(
+    session.subscriptionStatus &&
+      session.subscriptionStatus.enabled &&
+      !session.subscriptionStatus.isSubscribed,
+  );
+
+  const isInGame =
+    !subscriptionBlocked && Boolean(session.activeRoom || localArenaConfig);
+  const showBackButton =
+    !isInGame &&
+    (adminModalOpen ||
+      notificationsOpen ||
+      settingsOpen ||
+      (!subscriptionBlocked && activeTab !== 'home'));
+
+  useTelegramBackButton(showBackButton, () => {
+    if (adminModalOpen) {
+      setAdminModalOpen(false);
+    } else if (notificationsOpen) {
+      setNotificationsOpen(false);
+    } else if (settingsOpen) {
+      setSettingsOpen(false);
+    } else if (!subscriptionBlocked && activeTab !== 'home') {
+      setActiveTab('home');
+    }
+  });
+
+  // Loading state during initial Telegram / server session bootstrap
+  if (!session.ready) {
+    return (
+      <div className="flex min-h-[100dvh] flex-col items-center justify-center bg-[#09090d] px-4 text-center text-white">
+        <Loader2 className="h-8 w-8 animate-spin text-violet-400" />
+        <p className="font-display mt-4 text-base font-bold">
+          Подключение к PLAYX GAME...
+        </p>
+      </div>
+    );
+  }
+
+  // Mandatory Telegram Channel Subscription Gate (shown immediately before main menu)
+  if (subscriptionBlocked && session.subscriptionStatus) {
+    return (
+      <>
+        <SubscriptionGateScreen
+          status={session.subscriptionStatus}
+          checking={session.checkingSubscription}
+          onVerify={session.verifySubscription}
+          onOpenAdmin={() => setAdminModalOpen(true)}
+        />
+        <AdminSubscriptionModal
+          open={adminModalOpen}
+          sessionToken={session.token}
+          onClose={() => setAdminModalOpen(false)}
+          onConfigChanged={session.verifySubscription}
+        />
+      </>
+    );
+  }
+
+  // Active Online Checkers Match or Private Waiting Room
+  if (session.activeRoom) {
+    return (
+      <CheckersModule
+        arenaConfig={ONLINE_ARENA_CONFIG}
+        profile={session.profile}
+        token={session.token}
+        activeRoom={session.activeRoom}
+        wsConnected={session.wsConnected}
+        roomError={session.roomError}
+        soundEnabled={soundEnabled}
+        onToggleSound={handleToggleSound}
+        onSendOnlineMove={session.sendMove}
+        onResignOnline={session.resignRoom}
+        onOfferDrawOnline={session.offerDraw}
+        onRespondDrawOnline={session.respondDraw}
+        onOfferRematchOnline={session.offerRematch}
+        onLeaveOnlineRoom={session.leaveRoom}
+        onProfileSyncFromBot={session.applyServerProfileSync}
+        onExitToHome={handleExitOnlineToHome}
+      />
+    );
+  }
+
+  // Active Local / Server-Verified Bot Checkers Match
+  if (localArenaConfig) {
+    return (
+      <CheckersModule
+        arenaConfig={localArenaConfig}
+        profile={session.profile}
+        token={session.token}
+        activeRoom={null}
+        wsConnected={session.wsConnected}
+        roomError={null}
+        soundEnabled={soundEnabled}
+        onToggleSound={handleToggleSound}
+        onSendOnlineMove={session.sendMove}
+        onResignOnline={session.resignRoom}
+        onOfferDrawOnline={session.offerDraw}
+        onRespondDrawOnline={session.respondDraw}
+        onOfferRematchOnline={session.offerRematch}
+        onLeaveOnlineRoom={session.leaveRoom}
+        onProfileSyncFromBot={session.applyServerProfileSync}
+        onExitToHome={handleExitLocalToHome}
+      />
+    );
+  }
+
+  return (
+    <div className="min-h-[100dvh] w-full bg-[#09090d] text-white">
+      <PlayxHeader
+        profile={session.profile}
+        onlinePlayers={session.onlinePlayers}
+        unreadNotificationsCount={session.unreadNotificationsCount}
+        onOpenNotifications={handleOpenNotifications}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenProfile={() => handleSelectTab('profile')}
+        onGoHome={() => handleSelectTab('home')}
+      />
+
+      {session.authError && (
+        <div className="mx-auto mt-4 max-w-6xl px-4 sm:px-6">
+          <div className="rounded-xl border border-rose-500/40 bg-rose-500/15 px-4 py-3 text-xs font-semibold text-rose-300">
+            {session.authError}
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'home' && (
+        <HomeScreen
+          profile={session.profile}
+          leaderboard={session.leaderboard}
+          friends={session.friends}
+          pendingRequestsCount={session.pendingRequestsCount}
+          onlinePlayers={session.onlinePlayers}
+          wsConnected={session.wsConnected}
+          roomError={session.roomError}
+          onClearRoomError={session.clearRoomError}
+          onJoinMatchmaking={session.joinRandomMatchmaking}
+          onCreatePrivateRoom={session.createPrivateRoom}
+          onJoinPrivateRoom={session.joinPrivateRoom}
+          onChallengeFriend={session.challengeFriend}
+          onStartLocalOrBot={handleStartLocalOrBot}
+          onNavigateTab={handleSelectTab}
+        />
+      )}
+
+      {activeTab === 'games' && (
+        <GamesView
+          onlinePlayers={session.onlinePlayers}
+          wsConnected={session.wsConnected}
+          onJoinMatchmaking={session.joinRandomMatchmaking}
+          onCreatePrivateRoom={session.createPrivateRoom}
+          onStartLocalOrBot={handleStartLocalOrBot}
+        />
+      )}
+
+      {activeTab === 'ranking' && (
+        <LeaderboardView
+          currentPlayerId={session.profile?.playerId}
+          leaderboardByCategory={session.leaderboardByCategory}
+          loading={session.leaderboardLoading}
+          error={session.leaderboardError}
+          wsConnected={session.wsConnected}
+          onFetchLeaderboard={session.fetchLeaderboard}
+          onChallengeFriend={session.challengeFriend}
+          onOpenFriendsSearch={() => handleSelectTab('friends')}
+        />
+      )}
+
+      {activeTab === 'friends' && (
+        <FriendsView
+          profile={session.profile}
+          friends={session.friends}
+          incomingRequests={session.incomingRequests}
+          outgoingRequests={session.outgoingRequests}
+          loading={session.friendsLoading}
+          error={session.friendsError}
+          wsConnected={session.wsConnected}
+          onRefreshFriends={session.fetchFriends}
+          onSearchPlayers={session.searchPlayers}
+          onSendFriendRequest={session.sendFriendRequest}
+          onRespondFriendRequest={session.respondFriendRequest}
+          onRemoveFriend={session.removeFriend}
+          onChallengeFriend={session.challengeFriend}
+        />
+      )}
+
+      {activeTab === 'profile' && session.profile && (
+        <ProfileView
+          profile={session.profile}
+          history={session.history}
+          openEditInitially={openEditProfileSignal}
+          onClearOpenEditInitially={() => setOpenEditProfileSignal(false)}
+          onUpdateProfile={session.updateProfile}
+        />
+      )}
+
+      <BottomNav
+        activeTab={activeTab}
+        pendingRequestsCount={session.pendingRequestsCount}
+        onSelectTab={handleSelectTab}
+      />
+
+      {/* Global Matchmaking Overlay */}
+      {session.searchingMatch && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="matchmaking-modal-title"
+        >
+          <div className="animate-modal-enter w-full max-w-sm rounded-3xl border border-white/15 bg-[#12131a] p-7 text-center shadow-2xl">
+            <div className="relative mx-auto flex h-20 w-20 items-center justify-center">
+              <span
+                className="absolute inset-0 animate-ping rounded-full bg-violet-500/25"
+                aria-hidden="true"
+              />
+              <div className="relative flex h-14 w-14 items-center justify-center rounded-full bg-violet-600 text-white shadow-lg shadow-violet-950/70">
+                <Loader2 className="h-7 w-7 animate-spin" />
+              </div>
+            </div>
+
+            <h2
+              id="matchmaking-modal-title"
+              className="font-display mt-5 text-xl font-bold text-white"
+            >
+              Поиск соперника...
+            </h2>
+            <p className="mt-2 text-xs leading-relaxed text-slate-400">
+              Идёт поиск в рейтинговой очереди PLAYX GAME. Партия в шашки начнётся сразу после подключения соперника.
+            </p>
+
+            <button
+              type="button"
+              onClick={() => {
+                triggerHaptic('selection');
+                session.leaveMatchmaking();
+              }}
+              className="mt-6 flex min-h-[48px] w-full items-center justify-center rounded-xl border border-white/15 bg-[#191b24] text-sm font-semibold text-white transition-colors hover:bg-white/10 active:scale-[0.98]"
+            >
+              Отменить поиск
+            </button>
+          </div>
+        </div>
+      )}
+
+      <NotificationsModal
+        open={notificationsOpen}
+        notifications={session.notifications}
+        loading={session.notificationsLoading}
+        onClose={() => setNotificationsOpen(false)}
+        onMarkAllRead={() => session.markNotificationsRead()}
+        onRespondFriendRequest={session.respondFriendRequest}
+        onAcceptGameInvite={handleAcceptGameInvite}
+      />
+
+      <SettingsModal
+        open={settingsOpen}
+        soundEnabled={soundEnabled}
+        hapticsEnabled={hapticsEnabled}
+        wsConnected={session.wsConnected}
+        onClose={() => setSettingsOpen(false)}
+        onToggleSound={handleToggleSound}
+        onToggleHaptics={handleToggleHaptics}
+        onOpenEditProfile={handleOpenEditProfileFromSettings}
+        onOpenAdmin={() => setAdminModalOpen(true)}
+      />
+
+      <AdminSubscriptionModal
+        open={adminModalOpen}
+        sessionToken={session.token}
+        onClose={() => setAdminModalOpen(false)}
+        onConfigChanged={session.verifySubscription}
+      />
+    </div>
+  );
+}

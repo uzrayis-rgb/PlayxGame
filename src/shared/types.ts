@@ -1,0 +1,280 @@
+import type {
+  BoardState,
+  MoveHistoryEntry,
+  PlayerColor,
+  Position,
+} from './checkersEngine.ts';
+
+export type GameModuleId = 'checkers' | 'uno' | 'chess';
+export type GameModuleStatus = 'playable' | 'coming_soon';
+
+export type CheckersPlayMode =
+  | 'online_ranked'
+  | 'online_friend'
+  | 'bot'
+  | 'local';
+
+export type CheckersDifficulty = 'easy' | 'medium';
+
+export type LeaderboardCategory = 'global' | 'friends' | 'weekly';
+
+export interface AchievementItem {
+  id: string;
+  title: string;
+  description: string;
+  unlocked: boolean;
+  progress: number;
+  target: number;
+  tier: 'bronze' | 'silver' | 'gold';
+}
+
+export interface UserProfile {
+  playerId: string;
+  publicId: string;
+  telegramId: number | null;
+  username: string;
+  displayName: string;
+  bio: string;
+  avatarUrl: string | null;
+  rating: number;
+  globalRank: number;
+  totalGames: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  winRate: number;
+  bestStreak: number;
+  currentStreak: number;
+  isTelegramVerified: boolean;
+  achievements?: AchievementItem[];
+}
+
+export interface LeaderboardEntry {
+  rank: number;
+  globalRank: number;
+  playerId: string;
+  publicId: string;
+  username: string;
+  displayName: string;
+  avatarUrl: string | null;
+  rating: number;
+  wins: number;
+  totalGames: number;
+  winRate: number;
+  online: boolean;
+  weeklyPoints?: number;
+  weeklyWins?: number;
+}
+
+export interface LeaderboardResponse {
+  category: LeaderboardCategory;
+  entries: LeaderboardEntry[];
+  currentUser: LeaderboardEntry | null;
+}
+
+export interface FriendInfo {
+  playerId: string;
+  publicId: string;
+  username: string;
+  displayName: string;
+  avatarUrl: string | null;
+  rating: number;
+  globalRank: number;
+  wins: number;
+  totalGames: number;
+  winRate: number;
+  online: boolean;
+}
+
+export interface FriendRequestInfo {
+  id: string;
+  fromPlayerId: string;
+  fromPublicId: string;
+  fromUsername: string;
+  fromDisplayName: string;
+  fromAvatarUrl: string | null;
+  fromRating: number;
+  toPlayerId: string;
+  toPublicId: string;
+  toUsername: string;
+  toDisplayName: string;
+  toAvatarUrl: string | null;
+  toRating: number;
+  status: 'pending' | 'accepted' | 'rejected';
+  createdAt: string;
+}
+
+export interface PlayerSearchResult {
+  playerId: string;
+  publicId: string;
+  username: string;
+  displayName: string;
+  avatarUrl: string | null;
+  rating: number;
+  globalRank: number;
+  wins: number;
+  totalGames: number;
+  winRate: number;
+  online: boolean;
+  relationship: 'self' | 'friend' | 'outgoing_pending' | 'incoming_pending' | 'none';
+}
+
+export interface AppNotification {
+  id: string;
+  type: 'friend_request' | 'friend_accepted' | 'game_invite' | 'system';
+  title: string;
+  message: string;
+  read: boolean;
+  createdAt: string;
+  data?: {
+    requestId?: string;
+    roomCode?: string;
+    fromPlayerId?: string;
+    fromDisplayName?: string;
+  };
+}
+
+export interface MatchRecord {
+  id: string;
+  gameId: GameModuleId;
+  mode: CheckersPlayMode;
+  whitePlayerId: string;
+  whiteName: string;
+  blackPlayerId: string;
+  blackName: string;
+  winner: PlayerColor | 'draw';
+  winReason: string;
+  whiteRatingBefore: number;
+  whiteRatingAfter: number;
+  blackRatingBefore: number;
+  blackRatingAfter: number;
+  totalMoves: number;
+  durationSec: number;
+  createdAt: string;
+}
+
+export interface RoomPlayerInfo {
+  playerId: string;
+  publicId: string;
+  username: string;
+  displayName: string;
+  avatarUrl: string | null;
+  rating: number;
+  connected: boolean;
+}
+
+export interface OnlineCheckersRoomState {
+  roomId: string;
+  roomCode: string;
+  gameId: 'checkers';
+  isPrivate: boolean;
+  isRanked: boolean;
+  status: 'waiting' | 'playing' | 'finished' | 'cancelled';
+  board: BoardState;
+  currentTurn: PlayerColor;
+  mustContinueFrom: Position | null;
+  lastMove: { from: Position; to: Position } | null;
+  moveCount: number;
+  quietMovesCount: number;
+  capturedByWhite: number;
+  capturedByBlack: number;
+  kingsPromoted: number;
+  moveHistory: MoveHistoryEntry[];
+  whitePlayer: RoomPlayerInfo | null;
+  blackPlayer: RoomPlayerInfo | null;
+  whiteTimeMs: number;
+  blackTimeMs: number;
+  turnStartedAt: number | null;
+  drawOfferBy: PlayerColor | null;
+  rematchVotes: {
+    white?: boolean;
+    black?: boolean;
+  };
+  winner: PlayerColor | 'draw' | null;
+  winReason: string | null;
+  ratingDelta: {
+    white: number;
+    black: number;
+  } | null;
+  matchSeq: number;
+  serverTimeMs: number;
+}
+
+export type WsClientMessage =
+  | { type: 'PING' }
+  | { type: 'JOIN_MATCHMAKING' }
+  | { type: 'LEAVE_MATCHMAKING' }
+  | { type: 'CREATE_PRIVATE_ROOM' }
+  | { type: 'JOIN_PRIVATE_ROOM'; roomCode: string }
+  | { type: 'CHALLENGE_FRIEND'; targetPlayerId: string }
+  | { type: 'REJOIN_ROOM'; roomId: string }
+  | { type: 'LEAVE_ROOM'; roomId: string }
+  | {
+      type: 'MAKE_MOVE';
+      roomId: string;
+      from: Position;
+      to: Position;
+      expectedMoveCount?: number;
+    }
+  | { type: 'RESIGN'; roomId: string }
+  | { type: 'OFFER_DRAW'; roomId: string }
+  | { type: 'RESPOND_DRAW'; roomId: string; accept: boolean }
+  | { type: 'OFFER_REMATCH'; roomId: string };
+
+export type WsServerMessage =
+  | { type: 'PONG'; serverTimeMs: number }
+  | { type: 'ONLINE_COUNT'; onlinePlayers: number }
+  | { type: 'MATCHMAKING_STATUS'; searching: boolean; queueSize: number }
+  | { type: 'ROOM_STATE'; room: OnlineCheckersRoomState }
+  | { type: 'ROOM_CANCELLED'; roomId: string }
+  | { type: 'PROFILE_SYNC'; profile: UserProfile; leaderboard: LeaderboardEntry[] }
+  | { type: 'NOTIFICATION_PUSH'; notification: AppNotification }
+  | { type: 'FRIEND_STATUS_CHANGED'; playerId: string; online: boolean }
+  | { type: 'ERROR'; message: string };
+
+export interface SubscriptionChannelPublic {
+  id: string;
+  title: string;
+  url: string;
+  logoUrl: string | null;
+  subscribed: boolean | null;
+}
+
+export interface SubscriptionStatus {
+  enabled: boolean;
+  requiredCount: number;
+  isSubscribed: boolean;
+  botConfigured: boolean;
+  telegramUserVerified: boolean;
+  errorMessage: string | null;
+  checkedAt: string | null;
+  channels: SubscriptionChannelPublic[];
+}
+
+export interface AdminChannelConfig {
+  id: string;
+  title: string;
+  url: string;
+  chatId: string;
+  logoUrl: string | null;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AdminSubscriptionConfig {
+  enabled: boolean;
+  requiredCount: number;
+  botConfigured: boolean;
+  channels: AdminChannelConfig[];
+}
+
+export interface AdminChannelCheckResult {
+  channelId: string;
+  title: string;
+  chatId: string;
+  ok: boolean;
+  botStatus: string | null;
+  error: string | null;
+}
+

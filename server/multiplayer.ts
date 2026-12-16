@@ -1,0 +1,1033 @@
+import crypto from 'node:crypto';
+import type { WebSocket } from 'ws';
+import {
+  applyStepMove,
+  createInitialBoard,
+  findMatchingLegalMove,
+  formatMoveNotation,
+  getOpponent,
+  serializeBoardPosition,
+  type BoardState,
+  type MoveHistoryEntry,
+  type PlayerColor,
+  type Position,
+} from '../src/shared/checkersEngine.ts';
+import type {
+  AppNotification,
+  OnlineCheckersRoomState,
+  RoomPlayerInfo,
+  WsClientMessage,
+  WsServerMessage,
+} from '../src/shared/types.ts';
+import {
+  createNotification,
+  finalizeMatchInDb,
+  getFriendIds,
+  getTopLeaderboard,
+  getUserById,
+  isPlayerSubscriptionSatisfied,
+} from './db.ts';
+
+const INITIAL_CLOCK_MS = 5 * 60 * 1000; // 5:00 per player
+const CLOCK_INCREMENT_MS = 3 * 1000; // +3s per completed turn
+const RECONNECT_GRACE_MS = 60 * 1000; // 60s reconnect window
+
+interface InternalRoom {
+  roomId: string;
+  roomCode: string;
+  isPrivate: boolean;
+  isRanked: boolean;
+  status: 'waiting' | 'playing' | 'finished' | 'cancelled';
+  board: BoardState;
+  currentTurn: PlayerColor;
+  mustContinueFrom: Position | null;
+  lastMove: { from: Position; to: Position } | null;
+  moveCount: number;
+  quietMovesCount: number;
+  capturedByWhite: number;
+  capturedByBlack: number;
+  kingsPromoted: number;
+  moveHistory: MoveHistoryEntry[];
+  positionCounts: Record<string, number>;
+  whitePlayerId: string | null;
+  blackPlayerId: string | null;
+  whiteTimeMs: number;
+  blackTimeMs: number;
+  turnStartedAt: number | null;
+  matchStartedAt: number | null;
+  drawOfferBy: PlayerColor | null;
+  rematchVotes: {
+    white?: boolean;
+    black?: boolean;
+  };
+  winner: PlayerColor | 'draw' | null;
+  winReason: string | null;
+  ratingDelta: { white: number; black: number } | null;
+  matchSeq: number;
+  disconnectTimers: {
+    white?: ReturnType<typeof setTimeout>;
+    black?: ReturnType<typeof setTimeout>;
+  };
+  updatedAt: number;
+}
+
+const playerSockets = new Map<string, Set<WebSocket>>();
+const matchmakingQueue: string[] = [];
+const roomsById = new Map<string, InternalRoom>();
+const roomsByCode = new Map<string, InternalRoom>();
+const playerActiveRoomId = new Map<string, string>();
+
+const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+function generateUniqueRoomCode(): string {
+  for (let i = 0; i < 20; i++) {
+    let code = '';
+    for (let k = 0; k < 6; k++) {
+      code += CODE_ALPHABET[Math.floor(Math.random() * CODE_ALPHABET.length)];
+    }
+    if (!roomsByCode.has(code)) return code;
+  }
+  return `PX${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+}
+
+function sendWs(ws: WebSocket, msg: WsServerMessage): void {
+  if (ws.readyState === 1) {
+    ws.send(JSON.stringify(msg));
+  }
+}
+
+function sendToPlayer(playerId: string, msg: WsServerMessage): void {
+  const sockets = playerSockets.get(playerId);
+  if (!sockets) return;
+  for (const ws of sockets) {
+    sendWs(ws, msg);
+  }
+}
+
+function broadcastOnlineCount(): void {
+  const count = playerSockets.size;
+  const msg: WsServerMessage = { type: 'ONLINE_COUNT', onlinePlayers: count };
+  const payload = JSON.stringify(msg);
+  for (const sockets of playerSockets.values()) {
+    for (const ws of sockets) {
+      if (ws.readyState === 1) {
+        ws.send(payload);
+      }
+    }
+  }
+}
+
+export function isPlayerOnline(playerId: string): boolean {
+  return (playerSockets.get(playerId)?.size ?? 0) > 0;
+}
+
+export function pushNotificationToPlayer(
+  playerId: string,
+  notification: AppNotification,
+): void {
+  sendToPlayer(playerId, {
+    type: 'NOTIFICATION_PUSH',
+    notification,
+  });
+}
+
+function notifyFriendsOnlineStatus(playerId: string, online: boolean): void {
+  const friendIds = getFriendIds(playerId);
+  if (friendIds.length === 0) return;
+  const msg: WsServerMessage = {
+    type: 'FRIEND_STATUS_CHANGED',
+    playerId,
+    online,
+  };
+  for (const friendId of friendIds) {
+    sendToPlayer(friendId, msg);
+  }
+}
+
+export function getOnlinePlayersCount(): number {
+  return playerSockets.size;
+}
+
+function buildPlayerInfo(playerId: string | null): RoomPlayerInfo | null {
+  if (!playerId) return null;
+  const user = getUserById(playerId);
+  if (!user) return null;
+  const connected = (playerSockets.get(playerId)?.size ?? 0) > 0;
+  return {
+    playerId: user.playerId,
+    publicId: user.publicId,
+    username: user.username,
+    displayName: user.displayName,
+    avatarUrl: user.avatarUrl,
+    rating: user.rating,
+    connected,
+  };
+}
+
+function getEffectiveClocks(room: InternalRoom): {
+  whiteTimeMs: number;
+  blackTimeMs: number;
+} {
+  if (room.status !== 'playing' || room.turnStartedAt === null) {
+    return {
+      whiteTimeMs: room.whiteTimeMs,
+      blackTimeMs: room.blackTimeMs,
+    };
+  }
+  const elapsed = Math.max(0, Date.now() - room.turnStartedAt);
+  if (room.currentTurn === 'white') {
+    return {
+      whiteTimeMs: Math.max(0, room.whiteTimeMs - elapsed),
+      blackTimeMs: room.blackTimeMs,
+    };
+  }
+  return {
+    whiteTimeMs: room.whiteTimeMs,
+    blackTimeMs: Math.max(0, room.blackTimeMs - elapsed),
+  };
+}
+
+export function serializeRoomState(
+  room: InternalRoom,
+): OnlineCheckersRoomState {
+  const clocks = getEffectiveClocks(room);
+  return {
+    roomId: room.roomId,
+    roomCode: room.roomCode,
+    gameId: 'checkers',
+    isPrivate: room.isPrivate,
+    isRanked: room.isRanked,
+    status: room.status,
+    board: room.board,
+    currentTurn: room.currentTurn,
+    mustContinueFrom: room.mustContinueFrom,
+    lastMove: room.lastMove,
+    moveCount: room.moveCount,
+    quietMovesCount: room.quietMovesCount,
+    capturedByWhite: room.capturedByWhite,
+    capturedByBlack: room.capturedByBlack,
+    kingsPromoted: room.kingsPromoted,
+    moveHistory: room.moveHistory,
+    whitePlayer: buildPlayerInfo(room.whitePlayerId),
+    blackPlayer: buildPlayerInfo(room.blackPlayerId),
+    whiteTimeMs: clocks.whiteTimeMs,
+    blackTimeMs: clocks.blackTimeMs,
+    turnStartedAt: room.turnStartedAt,
+    drawOfferBy: room.drawOfferBy,
+    rematchVotes: room.rematchVotes,
+    winner: room.winner,
+    winReason: room.winReason,
+    ratingDelta: room.ratingDelta,
+    matchSeq: room.matchSeq,
+    serverTimeMs: Date.now(),
+  };
+}
+
+function broadcastRoomState(room: InternalRoom): void {
+  const msg: WsServerMessage = {
+    type: 'ROOM_STATE',
+    room: serializeRoomState(room),
+  };
+  if (room.whitePlayerId) sendToPlayer(room.whitePlayerId, msg);
+  if (room.blackPlayerId) sendToPlayer(room.blackPlayerId, msg);
+}
+
+function clearDisconnectTimers(room: InternalRoom): void {
+  if (room.disconnectTimers.white) {
+    clearTimeout(room.disconnectTimers.white);
+    delete room.disconnectTimers.white;
+  }
+  if (room.disconnectTimers.black) {
+    clearTimeout(room.disconnectTimers.black);
+    delete room.disconnectTimers.black;
+  }
+}
+
+function concludeRoomMatch(
+  room: InternalRoom,
+  winner: PlayerColor | 'draw',
+  reason: string,
+): void {
+  if (room.status === 'finished') return;
+  clearDisconnectTimers(room);
+
+  const clocks = getEffectiveClocks(room);
+  room.whiteTimeMs = clocks.whiteTimeMs;
+  room.blackTimeMs = clocks.blackTimeMs;
+  room.turnStartedAt = null;
+  room.status = 'finished';
+  room.winner = winner;
+  room.winReason = reason;
+  room.drawOfferBy = null;
+  room.updatedAt = Date.now();
+
+  if (room.whitePlayerId && room.blackPlayerId) {
+    const whiteUser = getUserById(room.whitePlayerId);
+    const blackUser = getUserById(room.blackPlayerId);
+    const durationSec = room.matchStartedAt
+      ? Math.max(1, Math.round((Date.now() - room.matchStartedAt) / 1000))
+      : 1;
+
+    const deltas = finalizeMatchInDb({
+      matchId: `${room.roomId}_${room.matchSeq}`,
+      gameId: 'checkers',
+      mode: room.isPrivate ? 'online_friend' : 'online_ranked',
+      whitePlayerId: room.whitePlayerId,
+      whiteName: whiteUser?.displayName ?? 'Белые',
+      blackPlayerId: room.blackPlayerId,
+      blackName: blackUser?.displayName ?? 'Чёрные',
+      winner,
+      winReason: reason,
+      totalMoves: room.moveCount,
+      durationSec,
+      moveHistory: room.moveHistory,
+      isRanked: room.isRanked,
+    });
+
+    room.ratingDelta = {
+      white: deltas.whiteDelta,
+      black: deltas.blackDelta,
+    };
+
+    const leaderboard = getTopLeaderboard(3, isPlayerOnline);
+    const updatedWhite = getUserById(
+      room.whitePlayerId,
+      Boolean(whiteUser?.isTelegramVerified),
+    );
+    const updatedBlack = getUserById(
+      room.blackPlayerId,
+      Boolean(blackUser?.isTelegramVerified),
+    );
+
+    if (updatedWhite) {
+      sendToPlayer(room.whitePlayerId, {
+        type: 'PROFILE_SYNC',
+        profile: updatedWhite,
+        leaderboard,
+      });
+    }
+    if (updatedBlack) {
+      sendToPlayer(room.blackPlayerId, {
+        type: 'PROFILE_SYNC',
+        profile: updatedBlack,
+        leaderboard,
+      });
+    }
+  }
+
+  broadcastRoomState(room);
+}
+
+function createRoomInternal(params: {
+  isPrivate: boolean;
+  isRanked: boolean;
+  whitePlayerId: string;
+  blackPlayerId: string | null;
+}): InternalRoom {
+  const roomId = crypto.randomUUID();
+  const roomCode = generateUniqueRoomCode();
+  const initialBoard = createInitialBoard();
+  const now = Date.now();
+  const isReady = Boolean(params.whitePlayerId && params.blackPlayerId);
+
+  const room: InternalRoom = {
+    roomId,
+    roomCode,
+    isPrivate: params.isPrivate,
+    isRanked: params.isRanked,
+    status: isReady ? 'playing' : 'waiting',
+    board: initialBoard,
+    currentTurn: 'white',
+    mustContinueFrom: null,
+    lastMove: null,
+    moveCount: 0,
+    quietMovesCount: 0,
+    capturedByWhite: 0,
+    capturedByBlack: 0,
+    kingsPromoted: 0,
+    moveHistory: [],
+    positionCounts: {
+      [serializeBoardPosition(initialBoard, 'white')]: 1,
+    },
+    whitePlayerId: params.whitePlayerId,
+    blackPlayerId: params.blackPlayerId,
+    whiteTimeMs: INITIAL_CLOCK_MS,
+    blackTimeMs: INITIAL_CLOCK_MS,
+    turnStartedAt: isReady ? now : null,
+    matchStartedAt: isReady ? now : null,
+    drawOfferBy: null,
+    rematchVotes: {},
+    winner: null,
+    winReason: null,
+    ratingDelta: null,
+    matchSeq: 1,
+    disconnectTimers: {},
+    updatedAt: now,
+  };
+
+  roomsById.set(roomId, room);
+  roomsByCode.set(roomCode, room);
+  playerActiveRoomId.set(params.whitePlayerId, roomId);
+  if (params.blackPlayerId) {
+    playerActiveRoomId.set(params.blackPlayerId, roomId);
+  }
+
+  return room;
+}
+
+function removeFromQueue(playerId: string): void {
+  const idx = matchmakingQueue.indexOf(playerId);
+  if (idx !== -1) {
+    matchmakingQueue.splice(idx, 1);
+  }
+}
+
+export function getActiveRoomForPlayer(
+  playerId: string,
+): OnlineCheckersRoomState | null {
+  const roomId = playerActiveRoomId.get(playerId);
+  if (!roomId) return null;
+  const room = roomsById.get(roomId);
+  if (!room || room.status === 'cancelled') {
+    playerActiveRoomId.delete(playerId);
+    return null;
+  }
+  if (room.status === 'finished' && Date.now() - room.updatedAt > 120_000) {
+    playerActiveRoomId.delete(playerId);
+    return null;
+  }
+  return serializeRoomState(room);
+}
+
+export function registerPlayerSocket(playerId: string, ws: WebSocket): void {
+  let set = playerSockets.get(playerId);
+  const wasOffline = !set || set.size === 0;
+  if (!set) {
+    set = new Set();
+    playerSockets.set(playerId, set);
+  }
+  set.add(ws);
+
+  // Clear reconnect abandonment timer if player belongs to an active room
+  const activeId = playerActiveRoomId.get(playerId);
+  if (activeId) {
+    const room = roomsById.get(activeId);
+    if (room) {
+      if (room.whitePlayerId === playerId && room.disconnectTimers.white) {
+        clearTimeout(room.disconnectTimers.white);
+        delete room.disconnectTimers.white;
+      }
+      if (room.blackPlayerId === playerId && room.disconnectTimers.black) {
+        clearTimeout(room.disconnectTimers.black);
+        delete room.disconnectTimers.black;
+      }
+      if (room.status === 'playing' || room.status === 'waiting') {
+        broadcastRoomState(room);
+      }
+    }
+  }
+
+  broadcastOnlineCount();
+  if (wasOffline) {
+    notifyFriendsOnlineStatus(playerId, true);
+  }
+}
+
+export function unregisterPlayerSocket(playerId: string, ws: WebSocket): void {
+  const set = playerSockets.get(playerId);
+  let wentOffline = false;
+  if (set) {
+    set.delete(ws);
+    if (set.size === 0) {
+      playerSockets.delete(playerId);
+      removeFromQueue(playerId);
+      wentOffline = true;
+
+      // Start reconnect grace timer if player disconnected during an active match
+      const activeId = playerActiveRoomId.get(playerId);
+      if (activeId) {
+        const room = roomsById.get(activeId);
+        if (room && room.status === 'playing') {
+          const color: PlayerColor | null =
+            room.whitePlayerId === playerId
+              ? 'white'
+              : room.blackPlayerId === playerId
+                ? 'black'
+                : null;
+          if (color) {
+            broadcastRoomState(room);
+            room.disconnectTimers[color] = setTimeout(() => {
+              const stillOffline = (playerSockets.get(playerId)?.size ?? 0) === 0;
+              if (stillOffline && room.status === 'playing') {
+                const opp = getOpponent(color);
+                concludeRoomMatch(room, opp, 'Соперник отключился и не вернулся в игру');
+              }
+            }, RECONNECT_GRACE_MS);
+          }
+        }
+      }
+    }
+  }
+
+  broadcastOnlineCount();
+  if (wentOffline) {
+    notifyFriendsOnlineStatus(playerId, false);
+  }
+}
+
+export function handleWsClientMessage(
+  playerId: string,
+  ws: WebSocket,
+  rawMsg: WsClientMessage,
+): void {
+  switch (rawMsg.type) {
+    case 'PING': {
+      sendWs(ws, { type: 'PONG', serverTimeMs: Date.now() });
+      return;
+    }
+
+    case 'JOIN_MATCHMAKING': {
+      if (!isPlayerSubscriptionSatisfied(playerId)) {
+        sendWs(ws, {
+          type: 'MATCHMAKING_STATUS',
+          searching: false,
+          queueSize: matchmakingQueue.length,
+        });
+        sendWs(ws, {
+          type: 'ERROR',
+          message: 'Для игры необходимо подписаться на обязательные Telegram-каналы',
+        });
+        return;
+      }
+
+      const existingRoomId = playerActiveRoomId.get(playerId);
+      if (existingRoomId) {
+        const existingRoom = roomsById.get(existingRoomId);
+        if (existingRoom && existingRoom.status === 'playing') {
+          sendWs(ws, {
+            type: 'ROOM_STATE',
+            room: serializeRoomState(existingRoom),
+          });
+          return;
+        }
+        playerActiveRoomId.delete(playerId);
+      }
+
+      removeFromQueue(playerId);
+
+      // Find an active opponent in queue who is not already in a live match
+      const opponentId = matchmakingQueue.find((id) => {
+        if (id === playerId) return false;
+        if ((playerSockets.get(id)?.size ?? 0) === 0) return false;
+        const oppRoomId = playerActiveRoomId.get(id);
+        if (oppRoomId) {
+          const oppRoom = roomsById.get(oppRoomId);
+          if (oppRoom && oppRoom.status === 'playing') return false;
+        }
+        return true;
+      });
+
+      if (opponentId) {
+        removeFromQueue(opponentId);
+        sendToPlayer(opponentId, {
+          type: 'MATCHMAKING_STATUS',
+          searching: false,
+          queueSize: matchmakingQueue.length,
+        });
+        sendWs(ws, {
+          type: 'MATCHMAKING_STATUS',
+          searching: false,
+          queueSize: matchmakingQueue.length,
+        });
+
+        const randomize = Math.random() < 0.5;
+        const room = createRoomInternal({
+          isPrivate: false,
+          isRanked: true,
+          whitePlayerId: randomize ? opponentId : playerId,
+          blackPlayerId: randomize ? playerId : opponentId,
+        });
+        broadcastRoomState(room);
+      } else {
+        matchmakingQueue.push(playerId);
+        sendWs(ws, {
+          type: 'MATCHMAKING_STATUS',
+          searching: true,
+          queueSize: matchmakingQueue.length,
+        });
+      }
+      return;
+    }
+
+    case 'LEAVE_MATCHMAKING': {
+      removeFromQueue(playerId);
+      sendWs(ws, {
+        type: 'MATCHMAKING_STATUS',
+        searching: false,
+        queueSize: matchmakingQueue.length,
+      });
+      return;
+    }
+
+    case 'CREATE_PRIVATE_ROOM': {
+      if (!isPlayerSubscriptionSatisfied(playerId)) {
+        sendWs(ws, {
+          type: 'ERROR',
+          message: 'Для игры необходимо подписаться на обязательные Telegram-каналы',
+        });
+        return;
+      }
+      removeFromQueue(playerId);
+      // Cancel previous waiting room by this player
+      const prevId = playerActiveRoomId.get(playerId);
+      if (prevId) {
+        const prev = roomsById.get(prevId);
+        if (prev && prev.status === 'waiting') {
+          prev.status = 'cancelled';
+          roomsByCode.delete(prev.roomCode);
+          roomsById.delete(prev.roomId);
+        }
+      }
+
+      const room = createRoomInternal({
+        isPrivate: true,
+        isRanked: false,
+        whitePlayerId: playerId,
+        blackPlayerId: null,
+      });
+      broadcastRoomState(room);
+      return;
+    }
+
+    case 'CHALLENGE_FRIEND': {
+      if (!isPlayerSubscriptionSatisfied(playerId)) {
+        sendWs(ws, {
+          type: 'ERROR',
+          message: 'Для игры необходимо подписаться на обязательные Telegram-каналы',
+        });
+        return;
+      }
+      const targetPlayerId = String(rawMsg.targetPlayerId ?? '').trim();
+      if (!targetPlayerId || targetPlayerId === playerId || targetPlayerId.startsWith('bot_')) {
+        sendWs(ws, { type: 'ERROR', message: 'Некорректный получатель вызова' });
+        return;
+      }
+      const challenger = getUserById(playerId);
+      const targetUser = getUserById(targetPlayerId);
+      if (!challenger || !targetUser) {
+        sendWs(ws, { type: 'ERROR', message: 'Игрок не найден' });
+        return;
+      }
+
+      removeFromQueue(playerId);
+      const prevId = playerActiveRoomId.get(playerId);
+      if (prevId) {
+        const prev = roomsById.get(prevId);
+        if (prev && prev.status === 'waiting') {
+          prev.status = 'cancelled';
+          roomsByCode.delete(prev.roomCode);
+          roomsById.delete(prev.roomId);
+        }
+      }
+
+      const room = createRoomInternal({
+        isPrivate: true,
+        isRanked: false,
+        whitePlayerId: playerId,
+        blackPlayerId: null,
+      });
+
+      const notification = createNotification({
+        playerId: targetPlayerId,
+        type: 'game_invite',
+        title: 'Вызов на партию в шашки',
+        message: `${challenger.displayName} (@${challenger.username}) приглашает вас в комнату ${room.roomCode}.`,
+        data: {
+          roomCode: room.roomCode,
+          fromPlayerId: playerId,
+          fromDisplayName: challenger.displayName,
+        },
+      });
+
+      pushNotificationToPlayer(targetPlayerId, notification);
+      broadcastRoomState(room);
+      return;
+    }
+
+    case 'JOIN_PRIVATE_ROOM': {
+      if (!isPlayerSubscriptionSatisfied(playerId)) {
+        sendWs(ws, {
+          type: 'ERROR',
+          message: 'Для игры необходимо подписаться на обязательные Telegram-каналы',
+        });
+        return;
+      }
+      const code = String(rawMsg.roomCode ?? '')
+        .trim()
+        .toUpperCase();
+      if (!code) {
+        sendWs(ws, { type: 'ERROR', message: 'Введите корректный код комнаты' });
+        return;
+      }
+
+      const room = roomsByCode.get(code);
+      if (!room) {
+        sendWs(ws, { type: 'ERROR', message: 'Комната не найдена или истекла' });
+        return;
+      }
+
+      // Allow re-joining own waiting room or resuming active room
+      if (room.whitePlayerId === playerId || room.blackPlayerId === playerId) {
+        sendWs(ws, { type: 'ROOM_STATE', room: serializeRoomState(room) });
+        return;
+      }
+
+      if (room.status !== 'waiting' || room.blackPlayerId !== null) {
+        sendWs(ws, { type: 'ERROR', message: 'Эта комната уже заполнена' });
+        return;
+      }
+
+      removeFromQueue(playerId);
+      room.blackPlayerId = playerId;
+      room.status = 'playing';
+      room.turnStartedAt = Date.now();
+      room.matchStartedAt = Date.now();
+      room.updatedAt = Date.now();
+      playerActiveRoomId.set(playerId, room.roomId);
+      broadcastRoomState(room);
+      return;
+    }
+
+    case 'REJOIN_ROOM': {
+      const room = roomsById.get(rawMsg.roomId);
+      if (!room) {
+        sendWs(ws, { type: 'ROOM_CANCELLED', roomId: rawMsg.roomId });
+        return;
+      }
+      if (room.whitePlayerId !== playerId && room.blackPlayerId !== playerId) {
+        sendWs(ws, { type: 'ERROR', message: 'Нет доступа к этой комнате' });
+        return;
+      }
+      if (room.whitePlayerId === playerId && room.disconnectTimers.white) {
+        clearTimeout(room.disconnectTimers.white);
+        delete room.disconnectTimers.white;
+      }
+      if (room.blackPlayerId === playerId && room.disconnectTimers.black) {
+        clearTimeout(room.disconnectTimers.black);
+        delete room.disconnectTimers.black;
+      }
+      sendWs(ws, { type: 'ROOM_STATE', room: serializeRoomState(room) });
+      return;
+    }
+
+    case 'LEAVE_ROOM': {
+      const room = roomsById.get(rawMsg.roomId);
+      playerActiveRoomId.delete(playerId);
+      if (!room) return;
+
+      if (room.status === 'waiting' && room.whitePlayerId === playerId) {
+        room.status = 'cancelled';
+        roomsByCode.delete(room.roomCode);
+        roomsById.delete(room.roomId);
+        sendWs(ws, { type: 'ROOM_CANCELLED', roomId: room.roomId });
+        return;
+      }
+
+      if (room.status === 'playing') {
+        const myColor: PlayerColor | null =
+          room.whitePlayerId === playerId
+            ? 'white'
+            : room.blackPlayerId === playerId
+              ? 'black'
+              : null;
+        if (myColor) {
+          const user = getUserById(playerId);
+          concludeRoomMatch(
+            room,
+            getOpponent(myColor),
+            `${user?.displayName ?? 'Игрок'} покинул матч`,
+          );
+        }
+      }
+      return;
+    }
+
+    case 'MAKE_MOVE': {
+      const room = roomsById.get(rawMsg.roomId);
+      if (!room) {
+        sendWs(ws, { type: 'ERROR', message: 'Игровая комната не найдена' });
+        return;
+      }
+      if (room.status !== 'playing') {
+        sendWs(ws, { type: 'ROOM_STATE', room: serializeRoomState(room) });
+        return;
+      }
+
+      const myColor: PlayerColor | null =
+        room.whitePlayerId === playerId
+          ? 'white'
+          : room.blackPlayerId === playerId
+            ? 'black'
+            : null;
+      if (!myColor) {
+        sendWs(ws, { type: 'ERROR', message: 'Вы не являетесь участником этой комнаты' });
+        return;
+      }
+
+      // Idempotently ignore duplicate retransmissions of an already-applied move
+      if (
+        typeof rawMsg.expectedMoveCount === 'number' &&
+        rawMsg.expectedMoveCount !== room.moveCount
+      ) {
+        sendWs(ws, { type: 'ROOM_STATE', room: serializeRoomState(room) });
+        return;
+      }
+
+      if (
+        !rawMsg.from ||
+        !rawMsg.to ||
+        !Number.isInteger(rawMsg.from.row) ||
+        !Number.isInteger(rawMsg.from.col) ||
+        !Number.isInteger(rawMsg.to.row) ||
+        !Number.isInteger(rawMsg.to.col)
+      ) {
+        sendWs(ws, { type: 'ERROR', message: 'Некорректные координаты хода' });
+        sendWs(ws, { type: 'ROOM_STATE', room: serializeRoomState(room) });
+        return;
+      }
+
+      if (room.currentTurn !== myColor) {
+        sendWs(ws, { type: 'ERROR', message: 'Дождитесь своего хода' });
+        sendWs(ws, { type: 'ROOM_STATE', room: serializeRoomState(room) });
+        return;
+      }
+
+      // Check clock before processing move
+      const clocks = getEffectiveClocks(room);
+      if (myColor === 'white' && clocks.whiteTimeMs <= 0) {
+        concludeRoomMatch(room, 'black', 'У белых закончилось время');
+        return;
+      }
+      if (myColor === 'black' && clocks.blackTimeMs <= 0) {
+        concludeRoomMatch(room, 'white', 'У чёрных закончилось время');
+        return;
+      }
+
+      const legalMove = findMatchingLegalMove(
+        room.board,
+        myColor,
+        rawMsg.from,
+        rawMsg.to,
+        room.mustContinueFrom,
+      );
+      if (!legalMove) {
+        sendWs(ws, {
+          type: 'ERROR',
+          message: 'Недопустимый ход — требуется обязательный бой или верная клетка',
+        });
+        sendWs(ws, { type: 'ROOM_STATE', room: serializeRoomState(room) });
+        return;
+      }
+
+      const wasKing =
+        room.board[legalMove.from.row]?.[legalMove.from.col]?.isKing ?? false;
+      const outcome = applyStepMove(
+        room.board,
+        legalMove,
+        room.quietMovesCount,
+        room.positionCounts,
+      );
+
+      room.board = outcome.board;
+      room.lastMove = { from: legalMove.from, to: legalMove.to };
+      room.moveCount += 1;
+      room.drawOfferBy = null;
+      room.updatedAt = Date.now();
+
+      if (outcome.capturedPiece) {
+        if (myColor === 'white') room.capturedByWhite += 1;
+        else room.capturedByBlack += 1;
+      }
+      if (outcome.promoted) {
+        room.kingsPromoted += 1;
+      }
+
+      room.quietMovesCount =
+        legalMove.captured || !wasKing ? 0 : room.quietMovesCount + 1;
+
+      room.moveHistory.push({
+        ply: room.moveCount,
+        color: myColor,
+        from: legalMove.from,
+        to: legalMove.to,
+        captured: legalMove.captured,
+        promoted: outcome.promoted,
+        notation: formatMoveNotation(legalMove, outcome.promoted),
+        timestamp: Date.now(),
+      });
+
+      if (outcome.mustContinueFrom) {
+        room.mustContinueFrom = outcome.mustContinueFrom;
+        room.currentTurn = myColor;
+        // Keep current clock running during multi-jump chain
+        room.whiteTimeMs = clocks.whiteTimeMs;
+        room.blackTimeMs = clocks.blackTimeMs;
+        room.turnStartedAt = Date.now();
+        broadcastRoomState(room);
+        return;
+      }
+
+      // Turn completed: apply increment to active player and switch clock
+      if (myColor === 'white') {
+        room.whiteTimeMs = clocks.whiteTimeMs + CLOCK_INCREMENT_MS;
+        room.blackTimeMs = clocks.blackTimeMs;
+      } else {
+        room.whiteTimeMs = clocks.whiteTimeMs;
+        room.blackTimeMs = clocks.blackTimeMs + CLOCK_INCREMENT_MS;
+      }
+
+      room.mustContinueFrom = null;
+      room.currentTurn = outcome.nextTurn;
+      room.turnStartedAt = Date.now();
+
+      const posKey = serializeBoardPosition(room.board, room.currentTurn);
+      room.positionCounts[posKey] = (room.positionCounts[posKey] ?? 0) + 1;
+
+      if (outcome.winner && outcome.winReason) {
+        concludeRoomMatch(room, outcome.winner, outcome.winReason);
+        return;
+      }
+
+      broadcastRoomState(room);
+      return;
+    }
+
+    case 'RESIGN': {
+      const room = roomsById.get(rawMsg.roomId);
+      if (!room || room.status !== 'playing') return;
+      const myColor: PlayerColor | null =
+        room.whitePlayerId === playerId
+          ? 'white'
+          : room.blackPlayerId === playerId
+            ? 'black'
+            : null;
+      if (!myColor) return;
+      const user = getUserById(playerId);
+      concludeRoomMatch(
+        room,
+        getOpponent(myColor),
+        `${user?.displayName ?? 'Игрок'} сдался`,
+      );
+      return;
+    }
+
+    case 'OFFER_DRAW': {
+      const room = roomsById.get(rawMsg.roomId);
+      if (!room || room.status !== 'playing') return;
+      const myColor: PlayerColor | null =
+        room.whitePlayerId === playerId
+          ? 'white'
+          : room.blackPlayerId === playerId
+            ? 'black'
+            : null;
+      if (!myColor || room.drawOfferBy === myColor) return;
+      room.drawOfferBy = myColor;
+      broadcastRoomState(room);
+      return;
+    }
+
+    case 'RESPOND_DRAW': {
+      const room = roomsById.get(rawMsg.roomId);
+      if (!room || room.status !== 'playing' || !room.drawOfferBy) return;
+      const myColor: PlayerColor | null =
+        room.whitePlayerId === playerId
+          ? 'white'
+          : room.blackPlayerId === playerId
+            ? 'black'
+            : null;
+      if (!myColor || room.drawOfferBy === myColor) return;
+
+      if (rawMsg.accept) {
+        concludeRoomMatch(room, 'draw', 'Ничья по соглашению сторон');
+      } else {
+        room.drawOfferBy = null;
+        broadcastRoomState(room);
+      }
+      return;
+    }
+
+    case 'OFFER_REMATCH': {
+      const room = roomsById.get(rawMsg.roomId);
+      if (!room || room.status !== 'finished') return;
+      const myColor: PlayerColor | null =
+        room.whitePlayerId === playerId
+          ? 'white'
+          : room.blackPlayerId === playerId
+            ? 'black'
+            : null;
+      if (!myColor) return;
+
+      room.rematchVotes[myColor] = true;
+      if (room.rematchVotes.white && room.rematchVotes.black) {
+        // Swap sides fairly on rematch
+        const prevWhite = room.whitePlayerId;
+        const prevBlack = room.blackPlayerId;
+        room.whitePlayerId = prevBlack;
+        room.blackPlayerId = prevWhite;
+        room.board = createInitialBoard();
+        room.currentTurn = 'white';
+        room.mustContinueFrom = null;
+        room.lastMove = null;
+        room.moveCount = 0;
+        room.quietMovesCount = 0;
+        room.capturedByWhite = 0;
+        room.capturedByBlack = 0;
+        room.kingsPromoted = 0;
+        room.moveHistory = [];
+        room.positionCounts = {
+          [serializeBoardPosition(room.board, 'white')]: 1,
+        };
+        room.whiteTimeMs = INITIAL_CLOCK_MS;
+        room.blackTimeMs = INITIAL_CLOCK_MS;
+        room.turnStartedAt = Date.now();
+        room.matchStartedAt = Date.now();
+        room.drawOfferBy = null;
+        room.rematchVotes = {};
+        room.winner = null;
+        room.winReason = null;
+        room.ratingDelta = null;
+        room.matchSeq += 1;
+        room.status = 'playing';
+        room.updatedAt = Date.now();
+      }
+      broadcastRoomState(room);
+      return;
+    }
+  }
+}
+
+// Authoritative server clock & stale room sweep every 1 second
+setInterval(() => {
+  const now = Date.now();
+  for (const room of roomsById.values()) {
+    if (room.status === 'playing') {
+      const clocks = getEffectiveClocks(room);
+      if (clocks.whiteTimeMs <= 0) {
+        concludeRoomMatch(room, 'black', 'У белых закончилось время');
+      } else if (clocks.blackTimeMs <= 0) {
+        concludeRoomMatch(room, 'white', 'У чёрных закончилось время');
+      }
+    } else if (room.status === 'waiting' && now - room.updatedAt > 30 * 60 * 1000) {
+      room.status = 'cancelled';
+      roomsByCode.delete(room.roomCode);
+      roomsById.delete(room.roomId);
+      if (room.whitePlayerId) {
+        playerActiveRoomId.delete(room.whitePlayerId);
+        sendToPlayer(room.whitePlayerId, {
+          type: 'ROOM_CANCELLED',
+          roomId: room.roomId,
+        });
+      }
+    }
+  }
+}, 1000);

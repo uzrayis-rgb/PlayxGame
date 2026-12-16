@@ -1,0 +1,191 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+
+  --app-bg: #09090d;
+  --app-surface: #12131a;
+  --app-surface-elevated: #191b24;
+  --app-surface-muted: #1f222e;
+  --app-text: #f4f4f8;
+  --app-text-muted: #9398a8;
+  --app-border: rgba(255, 255, 255, 0.08);
+  --app-border-strong: rgba(255, 255, 255, 0.14);
+  --app-accent: #7c3aed;
+  --app-accent-bright: #8b5cf6;
+  --app-accent-text: #ffffff;
+
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+}
+
+@layer base {
+  html,
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--app-bg);
+    color: var(--app-text);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    overscroll-behavior: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-family: var(--font-display);
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Smooth capture & king promotion compositor-only animations */
+@keyframes kingCrownRise {
+  0% {
+    transform: scale(0.45) rotate(-18deg);
+    opacity: 0;
+  }
+  55% {
+    transform: scale(1.28) rotate(6deg);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1) rotate(0deg);
+    opacity: 1;
+  }
+}
+
+@keyframes kingRingFlare {
+  0% {
+    transform: scale(0.7);
+    opacity: 0.95;
+  }
+  100% {
+    transform: scale(1.55);
+    opacity: 0;
+  }
+}
+
+@keyframes captureBurst {
+  0% {
+    transform: scale(0.55);
+    opacity: 0.9;
+  }
+  60% {
+    transform: scale(1.2);
+    opacity: 0.55;
+  }
+  100% {
+    transform: scale(1.45);
+    opacity: 0;
+  }
+}
+
+@keyframes mandatoryRedGlow {
+  0%, 100% {
+    transform: scale(0.96);
+    opacity: 0.95;
+  }
+  50% {
+    transform: scale(1.06);
+    opacity: 0.55;
+  }
+}
+
+@keyframes modalEnter {
+  0% {
+    opacity: 0;
+    transform: translateY(10px) scale(0.97);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-king-crown {
+  animation: kingCrownRise 520ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-king-flare {
+  animation: kingRingFlare 680ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-capture-burst {
+  animation: captureBurst 380ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-mandatory-red {
+  animation: mandatoryRedGlow 1.15s ease-in-out infinite;
+}
+
+.animate-modal-enter {
+  animation: modalEnter 200ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes bellSwing {
+  0%, 100% {
+    transform: rotate(0deg) scale(1);
+  }
+  15% {
+    transform: rotate(12deg) scale(1.04);
+  }
+  30% {
+    transform: rotate(-10deg) scale(1.04);
+  }
+  45% {
+    transform: rotate(7deg) scale(1.02);
+  }
+  60% {
+    transform: rotate(-4deg) scale(1);
+  }
+  75% {
+    transform: rotate(0deg) scale(1);
+  }
+}
+
+@keyframes goldHaloPulse {
+  0%, 100% {
+    transform: scale(0.96);
+    opacity: 0.45;
+  }
+  50% {
+    transform: scale(1.08);
+    opacity: 0.85;
+  }
+}
+
+.animate-bell-swing {
+  transform-origin: top center;
+  animation: bellSwing 2.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.animate-gold-halo {
+  animation: goldHaloPulse 2.8s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-king-crown,
+  .animate-king-flare,
+  .animate-capture-burst,
+  .animate-mandatory-red,
+  .animate-modal-enter,
+  .animate-bell-swing,
+  .animate-gold-halo {
+    animation: none !important;
+  }
+}

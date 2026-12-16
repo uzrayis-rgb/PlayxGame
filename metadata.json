@@ -1,0 +1,8 @@
+{
+  "name": "Tabletop Hub — Checkers & Mini Games",
+  "description": "Telegram Mini App платформа PLAYX GAME с онлайн-шашками 8×8, игрой с ботом и рейтингом ELO.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
