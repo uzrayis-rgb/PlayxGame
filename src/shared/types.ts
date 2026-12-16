@@ -28,11 +28,25 @@ export interface AchievementItem {
   tier: 'bronze' | 'silver' | 'gold';
 }
 
+export interface ReferralInvitePreview {
+  displayName: string;
+  username: string;
+  avatarUrl: string | null;
+  joinedAt: string;
+}
+
+export interface ReferralStats {
+  totalInvited: number;
+  verifiedInvited: number;
+  recentInvites: ReferralInvitePreview[];
+}
+
 export interface UserProfile {
   playerId: string;
   publicId: string;
   telegramId: number | null;
   username: string;
+  firstName: string;
   displayName: string;
   bio: string;
   avatarUrl: string | null;
@@ -46,6 +60,11 @@ export interface UserProfile {
   bestStreak: number;
   currentStreak: number;
   isTelegramVerified: boolean;
+  welcomeShown: boolean;
+  referralCode: string;
+  referralLink: string;
+  referredByPlayerId: string | null;
+  referralStats?: ReferralStats;
   achievements?: AchievementItem[];
 }
 
@@ -166,6 +185,8 @@ export interface RoomPlayerInfo {
 export interface OnlineCheckersRoomState {
   roomId: string;
   roomCode: string;
+  inviteToken: string;
+  inviteUrl: string;
   gameId: 'checkers';
   isPrivate: boolean;
   isRanked: boolean;
@@ -206,6 +227,7 @@ export type WsClientMessage =
   | { type: 'LEAVE_MATCHMAKING' }
   | { type: 'CREATE_PRIVATE_ROOM' }
   | { type: 'JOIN_PRIVATE_ROOM'; roomCode: string }
+  | { type: 'JOIN_TABLE_INVITE'; inviteToken: string }
   | { type: 'CHALLENGE_FRIEND'; targetPlayerId: string }
   | { type: 'REJOIN_ROOM'; roomId: string }
   | { type: 'LEAVE_ROOM'; roomId: string }

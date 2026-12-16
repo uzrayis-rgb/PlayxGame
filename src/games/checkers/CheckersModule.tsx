@@ -42,7 +42,8 @@ import type {
 } from '../../shared/types';
 import { CheckersBoard } from './CheckersBoard';
 import {
-  shareTelegramRoomInvite,
+  resolveAbsoluteTableInviteUrl,
+  shareTelegramTableInvite,
   triggerHaptic,
   useTelegramBackButton,
 } from '../../services/telegram';
@@ -217,6 +218,7 @@ export function CheckersModule({
   const [captureBurstPos, setCaptureBurstPos] = useState<Position | null>(null);
   const [promotedPieceId, setPromotedPieceId] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [copiedInviteUrl, setCopiedInviteUrl] = useState(false);
   const [historyOpenMobile, setHistoryOpenMobile] = useState(false);
 
   const localPositionsRef = useRef<Record<string, number>>({
@@ -1038,95 +1040,7 @@ export function CheckersModule({
 
   useTelegramBackButton(true, requestExit);
 
-  // Private Room Waiting Screen
-  if (isOnline && activeRoom?.status === 'waiting') {
-    const handleCopyCode = async () => {
-      triggerHaptic('selection');
-      try {
-        await navigator.clipboard.writeText(activeRoom.roomCode);
-        setCopiedCode(true);
-        window.setTimeout(() => setCopiedCode(false), 1800);
-      } catch {
-        // Ignore
-      }
-    };
-
-    const handleShareInvite = () => {
-      triggerHaptic('move');
-      const sent = shareTelegramRoomInvite(activeRoom.roomCode);
-      if (!sent) {
-        handleCopyCode();
-      }
-    };
-
-    return (
-      <div
-        className="flex min-h-[100dvh] w-full flex-col items-center justify-center bg-[#09090d] px-5 text-center"
-        style={{
-          paddingTop: 'var(--safe-top)',
-          paddingBottom: 'var(--safe-bottom)',
-        }}
-      >
-        <div className="w-full max-w-sm rounded-3xl border border-white/15 bg-[#12131a] p-7 shadow-2xl">
-          <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-violet-600/20 text-violet-400 ring-1 ring-violet-500/40">
-            <Loader2 className="h-7 w-7 animate-spin" />
-          </div>
-
-          <h1 className="font-display mt-5 text-xl font-bold text-white">
-            Комната создана
-          </h1>
-          <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
-            Отправьте этот код другу. Игра в шашки начнётся автоматически, как только он подключится.
-          </p>
-
-          <div className="mt-5 rounded-2xl border border-violet-500/35 bg-[#0b0c11] p-4">
-            <p className="text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
-              Код комнаты
-            </p>
-            <p className="font-mono-tabular mt-1 text-3xl font-extrabold tracking-[0.2em] text-violet-300">
-              {activeRoom.roomCode}
-            </p>
-          </div>
-
-          <div className="mt-4 grid grid-cols-2 gap-2.5">
-            <button
-              type="button"
-              onClick={handleCopyCode}
-              className="flex min-h-[46px] items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-[#191b24] text-xs font-semibold text-white hover:bg-white/10"
-            >
-              {copiedCode ? (
-                <Check className="h-4 w-4 text-emerald-400" />
-              ) : (
-                <Copy className="h-4 w-4" />
-              )}
-              <span>{copiedCode ? 'Скопировано' : 'Копировать код'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={handleShareInvite}
-              className="flex min-h-[46px] items-center justify-center gap-1.5 rounded-xl bg-violet-600 text-xs font-semibold text-white hover:bg-violet-500"
-            >
-              <Share2 className="h-4 w-4" />
-              <span>Пригласить друга</span>
-            </button>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => {
-              triggerHaptic('selection');
-              onLeaveOnlineRoom(activeRoom.roomId);
-              onExitToHome();
-            }}
-            className="mt-3 flex min-h-[46px] w-full items-center justify-center rounded-xl border border-white/10 text-xs font-semibold text-slate-300 hover:bg-white/5"
-          >
-            Отменить комнату
-          </button>
-        </div>
-      </div>
-    );
-  }
+  const isWaitingForFriend = Boolean(isOnline && activeRoom?.status === 'waiting');
 
   const counts = countPieces(board);
   const topColor: PlayerColor = isBoardFlipped ? 'white' : 'black';
@@ -1144,7 +1058,9 @@ export function CheckersModule({
     : null;
 
   const topName = isOnline
-    ? topPlayer?.displayName || 'Соперник'
+    ? isWaitingForFriend && !topPlayer
+      ? 'Ожидание друга...'
+      : topPlayer?.displayName || 'Соперник'
     : isBot
       ? `Бот PLAYX (${arenaConfig.kind === 'bot' && arenaConfig.difficulty === 'easy' ? 'Обычный' : 'Мастер'})`
       : 'Игрок 2';
@@ -1153,6 +1069,64 @@ export function CheckersModule({
     : isBot
       ? profile?.displayName || 'Вы'
       : 'Игрок 1';
+
+  const tableShareUrl =
+    isOnline && activeRoom
+      ? resolveAbsoluteTableInviteUrl(
+          activeRoom.inviteUrl,
+          activeRoom.inviteToken,
+        )
+      : '';
+
+  const handleCopyInviteLink = async () => {
+    if (!tableShareUrl) return;
+    triggerHaptic('selection');
+    try {
+      await navigator.clipboard.writeText(tableShareUrl);
+      setCopiedInviteUrl(true);
+      window.setTimeout(() => setCopiedInviteUrl(false), 2000);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  const handleCopyTableCode = async () => {
+    if (!activeRoom) return;
+    triggerHaptic('selection');
+    try {
+      await navigator.clipboard.writeText(activeRoom.roomCode);
+      setCopiedCode(true);
+      window.setTimeout(() => setCopiedCode(false), 1800);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  const handleInviteFriendAtTable = async () => {
+    if (!activeRoom) return;
+    triggerHaptic('move');
+    const sharedViaTelegram = shareTelegramTableInvite(
+      tableShareUrl,
+      activeRoom.roomCode,
+      activeRoom.inviteToken,
+    );
+    if (sharedViaTelegram) return;
+
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: 'PLAYX GAME — Приглашение за игровой стол',
+          text: `Сыграем в шашки на PLAYX GAME! Зайди по ссылке за мой игровой стол (код: ${activeRoom.roomCode}):`,
+          url: tableShareUrl,
+        });
+        return;
+      } catch {
+        // Fall back to clipboard copy below
+      }
+    }
+
+    await handleCopyInviteLink();
+  };
 
   const opponentDisconnected =
     isOnline &&
@@ -1185,17 +1159,19 @@ export function CheckersModule({
           : summary.winner === 'white'
             ? 'Победил Игрок 1'
             : 'Победил Игрок 2'
-    : isAiAnimating
-      ? 'Бот PLAYX думает...'
-      : isOnline
-        ? turn === myOnlineColor
-          ? 'ВАШ ХОД'
-          : 'ХОД СОПЕРНИКА'
-        : isBot
-          ? 'ВАШ ХОД'
-          : turn === 'white'
-            ? 'ХОД БЕЛЫХ'
-            : 'ХОД ЧЁРНЫХ';
+    : isWaitingForFriend
+      ? 'ИГРОВОЙ СТОЛ · ОЖИДАНИЕ'
+      : isAiAnimating
+        ? 'Бот PLAYX думает...'
+        : isOnline
+          ? turn === myOnlineColor
+            ? 'ВАШ ХОД'
+            : 'ХОД СОПЕРНИКА'
+          : isBot
+            ? 'ВАШ ХОД'
+            : turn === 'white'
+              ? 'ХОД БЕЛЫХ'
+              : 'ХОД ЧЁРНЫХ';
 
   const myRematchVoted = Boolean(activeRoom?.rematchVotes?.[myOnlineColor]);
   const oppRematchVoted = Boolean(
@@ -1376,6 +1352,68 @@ export function CheckersModule({
             )}
           </div>
 
+          {/* In-Table Friend Invitation Bar (Seat 2 empty while host waits at table) */}
+          {isWaitingForFriend && activeRoom && (
+            <div className="w-full max-w-[min(92vw,52dvh,460px)] sm:max-w-[min(84vw,58dvh,510px)] rounded-xl border border-violet-500/40 bg-[#151624] px-3 py-2.5 shadow-lg">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  <Loader2 className="h-4 w-4 shrink-0 animate-spin text-violet-400" />
+                  <div className="min-w-0">
+                    <p className="truncate text-xs font-bold text-white">
+                      Место соперника свободно · стол{' '}
+                      <span className="font-mono-tabular text-violet-300">
+                        {activeRoom.roomCode}
+                      </span>
+                    </p>
+                    <p className="truncate text-[11px] text-slate-400">
+                      {copiedInviteUrl
+                        ? 'Ссылка-приглашение скопирована!'
+                        : 'Друг сразу подключится именно за этот стол'}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleInviteFriendAtTable}
+                    className="flex min-h-[38px] items-center gap-1.5 rounded-lg bg-gradient-to-r from-violet-600 to-purple-600 px-3 text-xs font-bold text-white shadow-md shadow-violet-950/60 transition-all hover:from-violet-500 hover:to-purple-500 active:scale-[0.98]"
+                  >
+                    <Share2 className="h-3.5 w-3.5 shrink-0" />
+                    <span>ПРИГЛАСИТЬ ДРУГА</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleCopyInviteLink}
+                    title="Скопировать ссылку-приглашение"
+                    aria-label="Скопировать ссылку-приглашение"
+                    className="flex min-h-[38px] min-w-[38px] items-center justify-center rounded-lg border border-white/10 bg-[#1f2131] text-slate-200 transition-colors hover:bg-white/10"
+                  >
+                    {copiedInviteUrl ? (
+                      <Check className="h-3.5 w-3.5 text-emerald-400" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleCopyTableCode}
+                    title="Скопировать код стола"
+                    className="font-mono-tabular flex min-h-[38px] items-center gap-1 rounded-lg border border-white/10 bg-[#1f2131] px-2 text-[11px] font-bold text-violet-300 transition-colors hover:bg-white/10"
+                  >
+                    {copiedCode ? (
+                      <Check className="h-3 w-3 text-emerald-400" />
+                    ) : (
+                      <span>{activeRoom.roomCode}</span>
+                    )}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Interactive 8x8 Board */}
           <CheckersBoard
             board={board}
@@ -1495,56 +1533,86 @@ export function CheckersModule({
         </aside>
       </main>
 
-      {/* Bottom Action Bar (Resign + Draw Offer / Restart) */}
+      {/* Bottom Action Bar (Cancel waiting table OR Resign + Draw Offer / Restart) */}
       <footer className="shrink-0 border-t border-white/10 bg-[#12131a] px-3 py-2.5 sm:px-6">
         <div className="mx-auto grid max-w-lg grid-cols-2 gap-2.5">
-          {isOnline ? (
-            <button
-              type="button"
-              disabled={Boolean(summary) || Boolean(myDrawOfferPending) || activeRoom?.status !== 'playing'}
-              onClick={() => {
-                if (activeRoom) {
-                  triggerHaptic('selection');
-                  onOfferDrawOnline(activeRoom.roomId);
-                }
-              }}
-              className="flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-white/10 bg-[#191b24] px-3 text-xs font-semibold text-slate-200 transition-colors hover:border-violet-500/40 disabled:opacity-45 sm:text-sm"
-            >
-              <Handshake className="h-4 w-4 shrink-0 text-violet-400" />
-              <span className="truncate">
-                {myDrawOfferPending ? 'Ничья предложена...' : 'ПРЕДЛОЖИТЬ НИЧЬЮ'}
-              </span>
-            </button>
-          ) : (
+          {isWaitingForFriend && activeRoom ? (
             <button
               type="button"
               onClick={() => {
-                if (moveCount === 0 || summary) {
-                  resetLocalOrBotMatch();
-                } else {
-                  triggerHaptic('tap');
-                  setConfirmAction('restart');
-                }
+                triggerHaptic('selection');
+                onLeaveOnlineRoom(activeRoom.roomId);
+                onExitToHome();
               }}
-              className="flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-white/10 bg-[#191b24] px-3 text-xs font-semibold text-slate-200 transition-colors hover:border-violet-500/40 sm:text-sm"
+              className="col-span-2 flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 text-xs font-semibold text-rose-300 transition-colors hover:bg-rose-500/20 sm:text-sm"
             >
-              <RotateCcw className="h-4 w-4 shrink-0 text-violet-400" />
-              <span>Начать заново</span>
+              <ArrowLeft className="h-4 w-4 shrink-0" />
+              <span>Отменить игровой стол</span>
             </button>
-          )}
+          ) : isOnline ? (
+            <>
+              <button
+                type="button"
+                disabled={Boolean(summary) || Boolean(myDrawOfferPending) || activeRoom?.status !== 'playing'}
+                onClick={() => {
+                  if (activeRoom) {
+                    triggerHaptic('selection');
+                    onOfferDrawOnline(activeRoom.roomId);
+                  }
+                }}
+                className="flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-white/10 bg-[#191b24] px-3 text-xs font-semibold text-slate-200 transition-colors hover:border-violet-500/40 disabled:opacity-45 sm:text-sm"
+              >
+                <Handshake className="h-4 w-4 shrink-0 text-violet-400" />
+                <span className="truncate">
+                  {myDrawOfferPending ? 'Ничья предложена...' : 'ПРЕДЛОЖИТЬ НИЧЬЮ'}
+                </span>
+              </button>
 
-          <button
-            type="button"
-            disabled={Boolean(summary) || (isOnline && activeRoom?.status !== 'playing')}
-            onClick={() => {
-              triggerHaptic('tap');
-              setConfirmAction('resign');
-            }}
-            className="flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 text-xs font-semibold text-rose-300 transition-colors hover:bg-rose-500/20 disabled:opacity-45 sm:text-sm"
-          >
-            <Flag className="h-4 w-4 shrink-0" />
-            <span>СДАТЬСЯ</span>
-          </button>
+              <button
+                type="button"
+                disabled={Boolean(summary) || activeRoom?.status !== 'playing'}
+                onClick={() => {
+                  triggerHaptic('tap');
+                  setConfirmAction('resign');
+                }}
+                className="flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 text-xs font-semibold text-rose-300 transition-colors hover:bg-rose-500/20 disabled:opacity-45 sm:text-sm"
+              >
+                <Flag className="h-4 w-4 shrink-0" />
+                <span>СДАТЬСЯ</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  if (moveCount === 0 || summary) {
+                    resetLocalOrBotMatch();
+                  } else {
+                    triggerHaptic('tap');
+                    setConfirmAction('restart');
+                  }
+                }}
+                className="flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-white/10 bg-[#191b24] px-3 text-xs font-semibold text-slate-200 transition-colors hover:border-violet-500/40 sm:text-sm"
+              >
+                <RotateCcw className="h-4 w-4 shrink-0 text-violet-400" />
+                <span>Начать заново</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={Boolean(summary)}
+                onClick={() => {
+                  triggerHaptic('tap');
+                  setConfirmAction('resign');
+                }}
+                className="flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 text-xs font-semibold text-rose-300 transition-colors hover:bg-rose-500/20 disabled:opacity-45 sm:text-sm"
+              >
+                <Flag className="h-4 w-4 shrink-0" />
+                <span>СДАТЬСЯ</span>
+              </button>
+            </>
+          )}
         </div>
       </footer>
 

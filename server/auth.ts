@@ -52,6 +52,7 @@ export interface ParsedTelegramIdentity {
   playerId: string;
   telegramId: number | null;
   username: string;
+  firstName: string;
   displayName: string;
   avatarUrl: string | null;
   isTelegramVerified: boolean;
@@ -129,6 +130,7 @@ export function verifyAndExtractTelegramIdentity(input: {
           Number.isFinite(tgUser.id) &&
           tgUser.id > 0
         ) {
+          const firstName = tgUser.first_name?.trim() || '';
           const fullName = [tgUser.first_name, tgUser.last_name]
             .filter(Boolean)
             .join(' ')
@@ -139,6 +141,7 @@ export function verifyAndExtractTelegramIdentity(input: {
             playerId: `tg_${tgUser.id}`,
             telegramId: tgUser.id,
             username,
+            firstName: firstName || fullName || username,
             displayName: fullName || username,
             avatarUrl: tgUser.photo_url ?? null,
             isTelegramVerified: true,
@@ -168,6 +171,7 @@ export function verifyAndExtractTelegramIdentity(input: {
     playerId: rawGuestId,
     telegramId: null,
     username,
+    firstName: first.slice(0, 32),
     displayName,
     avatarUrl: null,
     isTelegramVerified: false,

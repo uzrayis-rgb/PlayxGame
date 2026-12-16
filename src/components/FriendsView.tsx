@@ -2,8 +2,11 @@ import { useEffect, useState } from 'react';
 import {
   Check,
   Clock,
+  Copy,
+  Gift,
   Loader2,
   Search,
+  Share2,
   Swords,
   Trash2,
   Trophy,
@@ -19,7 +22,10 @@ import type {
   UserProfile,
 } from '../shared/types';
 import { PlayerAvatar } from './PlayerAvatar';
-import { triggerHaptic } from '../services/telegram';
+import {
+  shareTelegramReferralLink,
+  triggerHaptic,
+} from '../services/telegram';
 
 interface FriendsViewProps {
   profile: UserProfile | null;
@@ -61,6 +67,7 @@ export function FriendsView({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
   const [subTab, setSubTab] = useState<'list' | 'ranking'>('list');
+  const [copiedInvite, setCopiedInvite] = useState(false);
 
   useEffect(() => {
     onRefreshFriends();
@@ -270,6 +277,96 @@ export function FriendsView({
           </button>
         </div>
       </div>
+
+      {/* Personal Friend Referral Banner */}
+      {profile && (
+        <section
+          aria-label="Приглашение друзей"
+          className="rounded-2xl border border-violet-500/30 bg-gradient-to-r from-[#17192c] via-[#131522] to-[#12131a] p-4 sm:p-5"
+        >
+          <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-violet-600/20 text-violet-300 ring-1 ring-violet-400/30">
+                <Gift className="h-5 w-5" />
+              </div>
+              <div>
+                <h2 className="font-display text-base font-bold text-white">
+                  Приглашай друзей в PLAYX GAME
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-400">
+                  По вашей личной ссылке приглашено друзей:{' '}
+                  <span className="font-mono-tabular font-bold text-white">
+                    {profile.referralStats?.totalInvited ?? 0}
+                  </span>
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={async () => {
+                  triggerHaptic('move');
+                  const url =
+                    profile.referralLink ||
+                    `${window.location.origin}/?startapp=${encodeURIComponent(profile.referralCode)}`;
+                  if (shareTelegramReferralLink(url)) return;
+                  if (typeof navigator !== 'undefined' && navigator.share) {
+                    try {
+                      await navigator.share({
+                        title: 'PLAYX GAME',
+                        text: 'Присоединяйся ко мне в PLAYX GAME!',
+                        url,
+                      });
+                      return;
+                    } catch {
+                      // Fall back to copy
+                    }
+                  }
+                  try {
+                    await navigator.clipboard.writeText(url);
+                    setCopiedInvite(true);
+                    setActionSuccess('Персональная ссылка скопирована!');
+                    window.setTimeout(() => setCopiedInvite(false), 2000);
+                  } catch {
+                    // Ignore
+                  }
+                }}
+                className="flex min-h-[42px] flex-1 items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 px-4 text-xs font-extrabold text-white shadow-md shadow-violet-950/60 hover:from-violet-500 hover:to-indigo-500 sm:flex-initial"
+              >
+                <Share2 className="h-3.5 w-3.5" />
+                <span>ПРИГЛАСИТЬ ДРУЗЕЙ</span>
+              </button>
+
+              <button
+                type="button"
+                aria-label="Скопировать ссылку-приглашение"
+                onClick={async () => {
+                  triggerHaptic('selection');
+                  const url =
+                    profile.referralLink ||
+                    `${window.location.origin}/?startapp=${encodeURIComponent(profile.referralCode)}`;
+                  try {
+                    await navigator.clipboard.writeText(url);
+                    setCopiedInvite(true);
+                    setActionSuccess('Персональная ссылка скопирована!');
+                    window.setTimeout(() => setCopiedInvite(false), 2000);
+                  } catch {
+                    // Ignore
+                  }
+                }}
+                className="flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-[#1a1c28] px-3 text-xs font-semibold text-slate-200 hover:bg-white/10"
+              >
+                {copiedInvite ? (
+                  <Check className="h-4 w-4 text-emerald-400" />
+                ) : (
+                  <Copy className="h-4 w-4" />
+                )}
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
 
       {/* Search Bar */}
       <section aria-label="Поиск игроков" className="rounded-2xl border border-white/10 bg-[#12131a] p-4">

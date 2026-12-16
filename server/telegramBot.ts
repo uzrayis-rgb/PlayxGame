@@ -1,12 +1,20 @@
+import crypto from 'node:crypto';
 import type {
   AdminChannelCheckResult,
   SubscriptionChannelPublic,
   SubscriptionStatus,
 } from '../src/shared/types.ts';
 import {
+  getEffectiveBotUsername,
   getSubscriptionConfig,
+  normalizeGameInviteToken,
+  normalizeReferralCodeInput,
+  recordPendingTelegramReferral,
+  recordPendingTelegramTableInvite,
   recordPlayerSubscriptionVerification,
+  setResolvedBotUsername,
 } from './db.ts';
+import { getLiveTableStatusForInvite } from './multiplayer.ts';
 
 interface TelegramApiResponse<T> {
   ok: boolean;
@@ -30,8 +38,19 @@ const SUBSCRIBED_STATUSES = new Set(['creator', 'administrator', 'member']);
 async function callTelegramBotApi<T>(
   botToken: string,
   method: string,
-  params: Record<string, string | number>,
+  params: Record<string, unknown>,
+  usePostJson = false,
 ): Promise<TelegramApiResponse<T>> {
+  if (usePostJson) {
+    const res = await fetch(`https://api.telegram.org/bot${botToken}/${method}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+      signal: AbortSignal.timeout(5500),
+    });
+    return (await res.json()) as TelegramApiResponse<T>;
+  }
+
   const url = new URL(`https://api.telegram.org/bot${botToken}/${method}`);
   for (const [k, v] of Object.entries(params)) {
     url.searchParams.set(k, String(v));
@@ -44,6 +63,274 @@ async function callTelegramBotApi<T>(
 
   const payload = (await res.json()) as TelegramApiResponse<T>;
   return payload;
+}
+
+let cachedBotIdentity: { id: number | null; username: string | null; fetchedAt: number } | null = null;
+let botIdentityPromise: Promise<{ id: number | null; username: string | null }> | null = null;
+
+export async function getBotPublicIdentity(): Promise<{
+  id: number | null;
+  username: string | null;
+}> {
+  const envUsername = process.env.TELEGRAM_BOT_USERNAME?.replace(/^@+/, '').trim() || null;
+  const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim() || '';
+
+  if (!botToken) {
+    if (envUsername) setResolvedBotUsername(envUsername);
+    return { id: null, username: envUsername };
+  }
+
+  const now = Date.now();
+  if (cachedBotIdentity && now - cachedBotIdentity.fetchedAt < 1000 * 60 * 30) {
+    return { id: cachedBotIdentity.id, username: cachedBotIdentity.username };
+  }
+
+  if (botIdentityPromise) return botIdentityPromise;
+
+  botIdentityPromise = (async () => {
+    try {
+      const me = await callTelegramBotApi<TelegramBotMe>(botToken, 'getMe', {});
+      const username = me.ok && me.result?.username ? me.result.username : envUsername;
+      const id = me.ok && me.result?.id ? me.result.id : null;
+      if (username) {
+        setResolvedBotUsername(username);
+      }
+      cachedBotIdentity = { id, username: username ?? null, fetchedAt: Date.now() };
+      return { id, username: username ?? null };
+    } catch {
+      return { id: null, username: getEffectiveBotUsername() ?? envUsername };
+    } finally {
+      botIdentityPromise = null;
+    }
+  })();
+
+  return botIdentityPromise;
+}
+
+export function getTelegramWebhookSecretToken(botToken: string): string {
+  return crypto
+    .createHmac('sha256', 'playx_tg_webhook_secret')
+    .update(botToken)
+    .digest('hex')
+    .slice(0, 48);
+}
+
+export function verifyTelegramWebhookSecret(headerValue: unknown): boolean {
+  const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim() || '';
+  if (!botToken) return false;
+  if (typeof headerValue !== 'string' || !headerValue.trim()) return false;
+  const expected = getTelegramWebhookSecretToken(botToken);
+  const a = Buffer.from(headerValue.trim(), 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+export async function ensureTelegramBotWebhook(appUrlRaw?: string | null): Promise<void> {
+  const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim() || '';
+  if (!botToken) return;
+
+  try {
+    await getBotPublicIdentity();
+    const base = (appUrlRaw || process.env.APP_URL || process.env.RENDER_EXTERNAL_URL || '').trim();
+    if (!/^https:\/\/[^\s]+$/i.test(base)) {
+      return;
+    }
+    const cleanBase = base.replace(/\/+$/, '');
+    const webhookUrl = `${cleanBase}/api/telegram/webhook`;
+    const secretToken = getTelegramWebhookSecretToken(botToken);
+
+    await callTelegramBotApi(
+      botToken,
+      'setWebhook',
+      {
+        url: webhookUrl,
+        secret_token: secretToken,
+        allowed_updates: ['message'],
+      },
+      true,
+    );
+  } catch (err) {
+    console.warn('Telegram bot initialization warning:', err instanceof Error ? err.message : err);
+  }
+}
+
+interface TelegramWebhookMessage {
+  message_id?: number;
+  text?: string;
+  from?: {
+    id?: number;
+    is_bot?: boolean;
+    first_name?: string;
+    username?: string;
+  };
+  chat?: {
+    id?: number;
+    type?: string;
+  };
+}
+
+export async function handleTelegramWebhookUpdate(
+  update: { message?: TelegramWebhookMessage },
+  appUrlFallback?: string | null,
+): Promise<void> {
+  const msg = update?.message;
+  if (!msg || !msg.text || !msg.from || !msg.chat) return;
+  if (msg.from.is_bot) return;
+  if (typeof msg.from.id !== 'number' || typeof msg.chat.id !== 'number') return;
+
+  const text = msg.text.trim();
+  const startMatch = /^\/start(?:@[a-zA-Z0-9_]+)?(?:\s+([^\s]+))?/i.exec(text);
+  if (!startMatch) return;
+
+  const rawStartParam = startMatch[1]?.trim() || '';
+  const gameInviteToken = normalizeGameInviteToken(rawStartParam);
+  const parsedRef = gameInviteToken ? null : normalizeReferralCodeInput(rawStartParam);
+
+  let referralRecorded = false;
+  if (parsedRef) {
+    const res = await recordPendingTelegramReferral({
+      telegramId: msg.from.id,
+      rawCode: parsedRef.normalizedCode,
+    });
+    referralRecorded = res.status === 'recorded';
+  }
+
+  const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim() || '';
+  if (!botToken) return;
+
+  const firstName = msg.from.first_name?.trim() || msg.from.username?.trim() || 'Игрок';
+  const configuredAppUrl = (
+    process.env.APP_URL ||
+    process.env.RENDER_EXTERNAL_URL ||
+    appUrlFallback ||
+    ''
+  )
+    .trim()
+    .replace(/\/+$/, '');
+
+  const hasHttpsMiniApp = /^https:\/\/[^\s]+$/i.test(configuredAppUrl);
+
+  if (gameInviteToken) {
+    const tableStatus = await getLiveTableStatusForInvite(gameInviteToken);
+    const tgPlayerId = `tg_${msg.from.id}`;
+    const canJoin = Boolean(
+      tableStatus &&
+        (tableStatus.status === 'waiting' ||
+          tableStatus.hostPlayerId === tgPlayerId ||
+          tableStatus.guestPlayerId === tgPlayerId),
+    );
+
+    if (canJoin && tableStatus) {
+      await recordPendingTelegramTableInvite({
+        telegramId: msg.from.id,
+        tableId: tableStatus.tableId,
+        inviteToken: tableStatus.inviteToken,
+      });
+
+      const tableMiniAppUrl = hasHttpsMiniApp
+        ? `${configuredAppUrl}?startapp=${encodeURIComponent(tableStatus.inviteToken)}`
+        : null;
+
+      const body: Record<string, unknown> = {
+        chat_id: msg.chat.id,
+        text: [
+          `👋 Привет, ${firstName}!`,
+          `🎲 Вас пригласили за игровой стол PLAYX GAME (код стола: ${tableStatus.roomCode}).`,
+          'Нажмите кнопку ниже, чтобы сразу открыть игру и занять место за столом!',
+        ].join('\n\n'),
+      };
+
+      if (tableMiniAppUrl) {
+        body.reply_markup = {
+          inline_keyboard: [
+            [
+              {
+                text: '🎮 Войти за игровой стол',
+                web_app: { url: tableMiniAppUrl },
+              },
+            ],
+          ],
+        };
+      }
+
+      await callTelegramBotApi(botToken, 'sendMessage', body, true).catch(() => {});
+      return;
+    }
+
+    let unavailableReason = '❌ Игровой стол не найден или срок приглашения истёк.';
+    if (tableStatus?.status === 'finished') {
+      unavailableReason = '🏁 Эта партия за игровым столом уже завершена.';
+    } else if (tableStatus?.status === 'cancelled') {
+      unavailableReason = '🚫 Создатель стола уже отменил игру.';
+    } else if (tableStatus?.status === 'expired') {
+      unavailableReason = '⌛ Срок действия приглашения за игровой стол истёк.';
+    } else if (tableStatus) {
+      unavailableReason =
+        '👥 Игровой стол уже заполнен — за столом могут играть только два игрока.';
+    }
+
+    const fallbackBody: Record<string, unknown> = {
+      chat_id: msg.chat.id,
+      text: [
+        `👋 Привет, ${firstName}!`,
+        unavailableReason,
+        'Вы можете открыть PLAYX GAME и создать новый игровой стол или сыграть с другими игроками.',
+      ].join('\n\n'),
+    };
+    if (hasHttpsMiniApp) {
+      fallbackBody.reply_markup = {
+        inline_keyboard: [
+          [
+            {
+              text: '🎮 Открыть PLAYX GAME',
+              web_app: { url: configuredAppUrl },
+            },
+          ],
+        ],
+      };
+    }
+    await callTelegramBotApi(botToken, 'sendMessage', fallbackBody, true).catch(
+      () => {},
+    );
+    return;
+  }
+
+  const miniAppUrl = hasHttpsMiniApp
+    ? parsedRef
+      ? `${configuredAppUrl}?startapp=${encodeURIComponent(parsedRef.normalizedCode)}`
+      : configuredAppUrl
+    : null;
+
+  const replyLines = [
+    `👋 Привет, ${firstName}!`,
+    'Добро пожаловать в PLAYX GAME — рейтинговую игровую арену в Telegram.',
+  ];
+  if (referralRecorded) {
+    replyLines.push('🎁 Приглашение от друга активировано! Запусти игру по кнопке ниже.');
+  } else {
+    replyLines.push('🎮 Нажми кнопку ниже, чтобы открыть игру, зарабатывать очки и соревноваться с друзьями!');
+  }
+
+  const body: Record<string, unknown> = {
+    chat_id: msg.chat.id,
+    text: replyLines.join('\n\n'),
+  };
+
+  if (miniAppUrl) {
+    body.reply_markup = {
+      inline_keyboard: [
+        [
+          {
+            text: '🎮 Открыть PLAYX GAME',
+            web_app: { url: miniAppUrl },
+          },
+        ],
+      ],
+    };
+  }
+
+  await callTelegramBotApi(botToken, 'sendMessage', body, true).catch(() => {});
 }
 
 export async function checkSingleChannelMembership(

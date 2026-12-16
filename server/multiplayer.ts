@@ -20,21 +20,30 @@ import type {
   WsServerMessage,
 } from '../src/shared/types.ts';
 import {
+  buildTableInviteLink,
+  createGameTableRecord,
   createNotification,
   finalizeMatchInDb,
   getFriendIds,
+  getGameTableByInviteToken,
+  getGameTableByRoomCode,
   getTopLeaderboard,
   getUserById,
   isPlayerSubscriptionSatisfied,
+  normalizeGameInviteToken,
+  updateGameTableStatus,
 } from './db.ts';
 
 const INITIAL_CLOCK_MS = 5 * 60 * 1000; // 5:00 per player
 const CLOCK_INCREMENT_MS = 3 * 1000; // +3s per completed turn
 const RECONNECT_GRACE_MS = 60 * 1000; // 60s reconnect window
+const WAITING_ROOM_TTL_MS = 30 * 60 * 1000; // 30 minutes invite window
 
 interface InternalRoom {
   roomId: string;
   roomCode: string;
+  inviteToken: string;
+  expiresAt: number;
   isPrivate: boolean;
   isRanked: boolean;
   status: 'waiting' | 'playing' | 'finished' | 'cancelled';
@@ -75,6 +84,7 @@ const playerSockets = new Map<string, Set<WebSocket>>();
 const matchmakingQueue: string[] = [];
 const roomsById = new Map<string, InternalRoom>();
 const roomsByCode = new Map<string, InternalRoom>();
+const roomsByInviteToken = new Map<string, InternalRoom>();
 const playerActiveRoomId = new Map<string, string>();
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -88,6 +98,16 @@ function generateUniqueRoomCode(): string {
     if (!roomsByCode.has(code)) return code;
   }
   return `PX${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+}
+
+function generateUniqueInviteToken(): string {
+  for (let i = 0; i < 10; i++) {
+    const token = `game_${crypto.randomBytes(10).toString('hex')}`;
+    if (!roomsByInviteToken.has(token.toLowerCase())) {
+      return token;
+    }
+  }
+  return `game_${crypto.randomBytes(12).toString('hex')}`;
 }
 
 function sendWs(ws: WebSocket, msg: WsServerMessage): void {
@@ -203,6 +223,8 @@ export async function serializeRoomState(
   return {
     roomId: room.roomId,
     roomCode: room.roomCode,
+    inviteToken: room.inviteToken,
+    inviteUrl: buildTableInviteLink(room.inviteToken),
     gameId: 'checkers',
     isPrivate: room.isPrivate,
     isRanked: room.isRanked,
@@ -270,6 +292,13 @@ async function concludeRoomMatch(
   room.drawOfferBy = null;
   room.updatedAt = Date.now();
 
+  updateGameTableStatus({
+    tableId: room.roomId,
+    status: 'finished',
+  }).catch((err) => {
+    console.error('Failed to update finished game table status:', err);
+  });
+
   if (room.whitePlayerId && room.blackPlayerId) {
     const [whiteUser, blackUser] = await Promise.all([
       getUserById(room.whitePlayerId),
@@ -325,6 +354,26 @@ async function concludeRoomMatch(
   await broadcastRoomState(room);
 }
 
+function cancelWaitingRoom(
+  room: InternalRoom,
+  dbStatus: 'cancelled' | 'expired',
+): void {
+  room.status = 'cancelled';
+  clearDisconnectTimers(room);
+  roomsByCode.delete(room.roomCode);
+  roomsByInviteToken.delete(room.inviteToken.toLowerCase());
+  roomsById.delete(room.roomId);
+  if (room.whitePlayerId && playerActiveRoomId.get(room.whitePlayerId) === room.roomId) {
+    playerActiveRoomId.delete(room.whitePlayerId);
+  }
+  updateGameTableStatus({
+    tableId: room.roomId,
+    status: dbStatus,
+  }).catch((err) => {
+    console.error('Failed to cancel game table in DB:', err);
+  });
+}
+
 function createRoomInternal(params: {
   isPrivate: boolean;
   isRanked: boolean;
@@ -333,13 +382,17 @@ function createRoomInternal(params: {
 }): InternalRoom {
   const roomId = crypto.randomUUID();
   const roomCode = generateUniqueRoomCode();
+  const inviteToken = generateUniqueInviteToken();
   const initialBoard = createInitialBoard();
   const now = Date.now();
+  const expiresAt = now + WAITING_ROOM_TTL_MS;
   const isReady = Boolean(params.whitePlayerId && params.blackPlayerId);
 
   const room: InternalRoom = {
     roomId,
     roomCode,
+    inviteToken,
+    expiresAt,
     isPrivate: params.isPrivate,
     isRanked: params.isRanked,
     status: isReady ? 'playing' : 'waiting',
@@ -374,12 +427,75 @@ function createRoomInternal(params: {
 
   roomsById.set(roomId, room);
   roomsByCode.set(roomCode, room);
+  roomsByInviteToken.set(inviteToken.toLowerCase(), room);
   playerActiveRoomId.set(params.whitePlayerId, roomId);
   if (params.blackPlayerId) {
     playerActiveRoomId.set(params.blackPlayerId, roomId);
   }
 
+  createGameTableRecord({
+    tableId: roomId,
+    roomCode,
+    inviteToken,
+    gameId: 'checkers',
+    isPrivate: params.isPrivate,
+    status: isReady ? 'playing' : 'waiting',
+    hostPlayerId: params.whitePlayerId,
+    guestPlayerId: params.blackPlayerId,
+    expiresAt: new Date(expiresAt).toISOString(),
+  }).catch((err) => {
+    console.error('Failed to persist game table:', err);
+  });
+
   return room;
+}
+
+export async function getLiveTableStatusForInvite(rawToken: string): Promise<{
+  tableId: string;
+  inviteToken: string;
+  roomCode: string;
+  status: 'waiting' | 'playing' | 'finished' | 'cancelled' | 'expired';
+  hostPlayerId: string;
+  guestPlayerId: string | null;
+} | null> {
+  const token = normalizeGameInviteToken(rawToken);
+  if (!token) return null;
+
+  const liveRoom = roomsByInviteToken.get(token.toLowerCase());
+  if (liveRoom) {
+    if (liveRoom.status === 'waiting' && Date.now() > liveRoom.expiresAt) {
+      cancelWaitingRoom(liveRoom, 'expired');
+      return {
+        tableId: liveRoom.roomId,
+        inviteToken: liveRoom.inviteToken,
+        roomCode: liveRoom.roomCode,
+        status: 'expired',
+        hostPlayerId: liveRoom.whitePlayerId ?? '',
+        guestPlayerId: liveRoom.blackPlayerId,
+      };
+    }
+    return {
+      tableId: liveRoom.roomId,
+      inviteToken: liveRoom.inviteToken,
+      roomCode: liveRoom.roomCode,
+      status: liveRoom.status,
+      hostPlayerId: liveRoom.whitePlayerId ?? '',
+      guestPlayerId: liveRoom.blackPlayerId,
+    };
+  }
+
+  const dbTable = await getGameTableByInviteToken(token);
+  if (!dbTable) return null;
+  const expiredByTime =
+    dbTable.status === 'waiting' && Date.parse(dbTable.expiresAt) < Date.now();
+  return {
+    tableId: dbTable.tableId,
+    inviteToken: dbTable.inviteToken,
+    roomCode: dbTable.roomCode,
+    status: expiredByTime ? 'expired' : dbTable.status,
+    hostPlayerId: dbTable.hostPlayerId,
+    guestPlayerId: dbTable.guestPlayerId,
+  };
 }
 
 function removeFromQueue(playerId: string): void {
@@ -602,9 +718,7 @@ export async function handleWsClientMessage(
       if (prevId) {
         const prev = roomsById.get(prevId);
         if (prev && prev.status === 'waiting') {
-          prev.status = 'cancelled';
-          roomsByCode.delete(prev.roomCode);
-          roomsById.delete(prev.roomId);
+          cancelWaitingRoom(prev, 'cancelled');
         }
       }
 
@@ -645,9 +759,7 @@ export async function handleWsClientMessage(
       if (prevId) {
         const prev = roomsById.get(prevId);
         if (prev && prev.status === 'waiting') {
-          prev.status = 'cancelled';
-          roomsByCode.delete(prev.roomCode);
-          roomsById.delete(prev.roomId);
+          cancelWaitingRoom(prev, 'cancelled');
         }
       }
 
@@ -675,47 +787,17 @@ export async function handleWsClientMessage(
       return;
     }
 
+    case 'JOIN_TABLE_INVITE': {
+      await joinRoomByInviteOrCode(playerId, ws, {
+        inviteToken: rawMsg.inviteToken,
+      });
+      return;
+    }
+
     case 'JOIN_PRIVATE_ROOM': {
-      if (!(await isPlayerSubscriptionSatisfied(playerId))) {
-        sendWs(ws, {
-          type: 'ERROR',
-          message: 'Для игры необходимо подписаться на обязательные Telegram-каналы',
-        });
-        return;
-      }
-      const code = String(rawMsg.roomCode ?? '')
-        .trim()
-        .toUpperCase();
-      if (!code) {
-        sendWs(ws, { type: 'ERROR', message: 'Введите корректный код комнаты' });
-        return;
-      }
-
-      const room = roomsByCode.get(code);
-      if (!room) {
-        sendWs(ws, { type: 'ERROR', message: 'Комната не найдена или истекла' });
-        return;
-      }
-
-      // Allow re-joining own waiting room or resuming active room
-      if (room.whitePlayerId === playerId || room.blackPlayerId === playerId) {
-        sendWs(ws, { type: 'ROOM_STATE', room: await serializeRoomState(room) });
-        return;
-      }
-
-      if (room.status !== 'waiting' || room.blackPlayerId !== null) {
-        sendWs(ws, { type: 'ERROR', message: 'Эта комната уже заполнена' });
-        return;
-      }
-
-      removeFromQueue(playerId);
-      room.blackPlayerId = playerId;
-      room.status = 'playing';
-      room.turnStartedAt = Date.now();
-      room.matchStartedAt = Date.now();
-      room.updatedAt = Date.now();
-      playerActiveRoomId.set(playerId, room.roomId);
-      await broadcastRoomState(room);
+      await joinRoomByInviteOrCode(playerId, ws, {
+        roomCode: rawMsg.roomCode,
+      });
       return;
     }
 
@@ -747,9 +829,7 @@ export async function handleWsClientMessage(
       if (!room) return;
 
       if (room.status === 'waiting' && room.whitePlayerId === playerId) {
-        room.status = 'cancelled';
-        roomsByCode.delete(room.roomCode);
-        roomsById.delete(room.roomId);
+        cancelWaitingRoom(room, 'cancelled');
         sendWs(ws, { type: 'ROOM_CANCELLED', roomId: room.roomId });
         return;
       }
@@ -1020,11 +1100,200 @@ export async function handleWsClientMessage(
         room.matchSeq += 1;
         room.status = 'playing';
         room.updatedAt = Date.now();
+        updateGameTableStatus({
+          tableId: room.roomId,
+          status: 'playing',
+          guestPlayerId: room.blackPlayerId,
+        }).catch((err) => {
+          console.error('Failed to update rematch table status:', err);
+        });
       }
       await broadcastRoomState(room);
       return;
     }
   }
+}
+
+// Join a game table by invite token or 6-char room code without creating a duplicate room
+async function joinRoomByInviteOrCode(
+  playerId: string,
+  ws: WebSocket,
+  lookup: { inviteToken?: string; roomCode?: string },
+): Promise<void> {
+  if (!(await isPlayerSubscriptionSatisfied(playerId))) {
+    sendWs(ws, {
+      type: 'ERROR',
+      message: 'Для игры необходимо подписаться на обязательные Telegram-каналы',
+    });
+    return;
+  }
+
+  let room: InternalRoom | undefined;
+
+  if (typeof lookup.inviteToken === 'string') {
+    const cleanToken = normalizeGameInviteToken(lookup.inviteToken);
+    if (!cleanToken) {
+      sendWs(ws, {
+        type: 'ERROR',
+        message: 'Недействительная ссылка-приглашение за игровой стол.',
+      });
+      return;
+    }
+    room = roomsByInviteToken.get(cleanToken.toLowerCase());
+    if (!room) {
+      const dbRecord = await getGameTableByInviteToken(cleanToken);
+      if (!dbRecord) {
+        sendWs(ws, {
+          type: 'ERROR',
+          message: 'Игровой стол не найден или срок приглашения истёк.',
+        });
+        return;
+      }
+      if (dbRecord.status === 'finished') {
+        sendWs(ws, {
+          type: 'ERROR',
+          message: 'Эта партия за игровым столом уже завершена.',
+        });
+        return;
+      }
+      if (dbRecord.status === 'cancelled') {
+        sendWs(ws, {
+          type: 'ERROR',
+          message: 'Создатель стола уже отменил игру.',
+        });
+        return;
+      }
+      if (dbRecord.status === 'playing' || dbRecord.guestPlayerId) {
+        sendWs(ws, {
+          type: 'ERROR',
+          message:
+            'Игровой стол уже заполнен — за столом могут играть только два игрока.',
+        });
+        return;
+      }
+      sendWs(ws, {
+        type: 'ERROR',
+        message: 'Игровой стол не найден или срок приглашения истёк.',
+      });
+      return;
+    }
+  } else {
+    const code = String(lookup.roomCode ?? '')
+      .trim()
+      .toUpperCase();
+    if (!/^[A-Z0-9]{4,10}$/.test(code)) {
+      sendWs(ws, { type: 'ERROR', message: 'Введите корректный код стола.' });
+      return;
+    }
+    room = roomsByCode.get(code);
+    if (!room) {
+      const dbRecord = await getGameTableByRoomCode(code);
+      if (dbRecord?.status === 'finished') {
+        sendWs(ws, {
+          type: 'ERROR',
+          message: 'Эта партия за игровым столом уже завершена.',
+        });
+        return;
+      }
+      if (dbRecord?.status === 'cancelled') {
+        sendWs(ws, {
+          type: 'ERROR',
+          message: 'Создатель стола уже отменил игру.',
+        });
+        return;
+      }
+      if (dbRecord?.status === 'playing' || dbRecord?.guestPlayerId) {
+        sendWs(ws, {
+          type: 'ERROR',
+          message:
+            'Игровой стол уже заполнен — за столом могут играть только два игрока.',
+        });
+        return;
+      }
+      sendWs(ws, {
+        type: 'ERROR',
+        message: 'Игровой стол не найден или срок приглашения истёк.',
+      });
+      return;
+    }
+  }
+
+  // Re-opening own link keeps existing seat (Host in Seat 1 or Guest in Seat 2)
+  if (room.whitePlayerId === playerId || room.blackPlayerId === playerId) {
+    playerActiveRoomId.set(playerId, room.roomId);
+    sendWs(ws, { type: 'ROOM_STATE', room: await serializeRoomState(room) });
+    return;
+  }
+
+  if (room.status === 'finished') {
+    sendWs(ws, {
+      type: 'ERROR',
+      message: 'Эта партия за игровым столом уже завершена.',
+    });
+    return;
+  }
+
+  if (room.status === 'cancelled') {
+    sendWs(ws, {
+      type: 'ERROR',
+      message: 'Создатель стола уже отменил игру.',
+    });
+    return;
+  }
+
+  if (room.status === 'waiting' && Date.now() > room.expiresAt) {
+    cancelWaitingRoom(room, 'expired');
+    sendWs(ws, {
+      type: 'ERROR',
+      message: 'Срок действия приглашения за игровой стол истёк.',
+    });
+    return;
+  }
+
+  if (room.status !== 'waiting' || room.blackPlayerId !== null) {
+    sendWs(ws, {
+      type: 'ERROR',
+      message:
+        'Игровой стол уже заполнен — за столом могут играть только два игрока.',
+    });
+    return;
+  }
+
+  // Prevent joining if the invited player is actively playing in another match
+  const ownActiveRoomId = playerActiveRoomId.get(playerId);
+  if (ownActiveRoomId && ownActiveRoomId !== room.roomId) {
+    const ownRoom = roomsById.get(ownActiveRoomId);
+    if (ownRoom && ownRoom.status === 'playing') {
+      sendWs(ws, {
+        type: 'ERROR',
+        message: 'Вы уже участвуете в другой активной партии.',
+      });
+      return;
+    }
+    if (ownRoom && ownRoom.status === 'waiting') {
+      cancelWaitingRoom(ownRoom, 'cancelled');
+    }
+  }
+
+  // Assign opponent strictly to Seat 2 (blackPlayerId) while Host remains Seat 1 (whitePlayerId)
+  const now = Date.now();
+  removeFromQueue(playerId);
+  room.blackPlayerId = playerId;
+  room.status = 'playing';
+  room.turnStartedAt = now;
+  room.matchStartedAt = now;
+  room.updatedAt = now;
+  playerActiveRoomId.set(playerId, room.roomId);
+
+  await updateGameTableStatus({
+    tableId: room.roomId,
+    status: 'playing',
+    guestPlayerId: playerId,
+  }).catch((err) => {
+    console.error('Failed to persist joined table state:', err);
+  });
+
+  await broadcastRoomState(room);
 }
 
 // Authoritative server clock & stale room sweep every 1 second
@@ -1042,15 +1311,14 @@ setInterval(() => {
         } else if (clocks.blackTimeMs <= 0) {
           await concludeRoomMatch(room, 'white', 'У чёрных закончилось время');
         }
-      } else if (room.status === 'waiting' && now - room.updatedAt > 30 * 60 * 1000) {
-        room.status = 'cancelled';
-        roomsByCode.delete(room.roomCode);
-        roomsById.delete(room.roomId);
-        if (room.whitePlayerId) {
-          playerActiveRoomId.delete(room.whitePlayerId);
-          sendToPlayer(room.whitePlayerId, {
+      } else if (room.status === 'waiting' && now > room.expiresAt) {
+        const whiteId = room.whitePlayerId;
+        const expiredRoomId = room.roomId;
+        cancelWaitingRoom(room, 'expired');
+        if (whiteId) {
+          sendToPlayer(whiteId, {
             type: 'ROOM_CANCELLED',
-            roomId: room.roomId,
+            roomId: expiredRoomId,
           });
         }
       }

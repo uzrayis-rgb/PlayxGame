@@ -380,16 +380,86 @@ export function getLaunchStartRoomCode(): string | null {
   return null;
 }
 
+export function getLaunchGameInviteToken(): string | null {
+  const extractValid = (raw: string | null | undefined): string | null => {
+    if (!raw || typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    const match = /^(game_[a-zA-Z0-9_-]{6,58})$/i.exec(trimmed);
+    return match ? match[1] : null;
+  };
+
+  try {
+    const sdkParam = extractValid(initData.startParam());
+    if (sdkParam) return sdkParam;
+  } catch {
+    // Ignore SDK signal read error
+  }
+
+  try {
+    const tgWin = window as unknown as {
+      Telegram?: { WebApp?: { initDataUnsafe?: { start_param?: string } } };
+    };
+    const unsafeParam = extractValid(
+      tgWin.Telegram?.WebApp?.initDataUnsafe?.start_param,
+    );
+    if (unsafeParam) return unsafeParam;
+  } catch {
+    // Ignore native WebApp read error
+  }
+
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const candidate =
+      params.get('startapp') ||
+      params.get('tgWebAppStartParam') ||
+      params.get('start') ||
+      params.get('table') ||
+      params.get('invite');
+    const urlParam = extractValid(candidate);
+    if (urlParam) return urlParam;
+  } catch {
+    // Ignore URL parse error
+  }
+
+  return null;
+}
+
+export function resolveAbsoluteTableInviteUrl(
+  inviteUrl?: string | null,
+  inviteToken?: string | null,
+): string {
+  const cleanUrl = (inviteUrl ?? '').trim();
+  if (/^https?:\/\//i.test(cleanUrl)) {
+    return cleanUrl;
+  }
+  const cleanToken = (inviteToken ?? '').trim();
+  if (typeof window === 'undefined') {
+    return cleanUrl || (cleanToken ? `/?startapp=${encodeURIComponent(cleanToken)}` : '');
+  }
+  if (cleanUrl.startsWith('/')) {
+    return `${window.location.origin}${cleanUrl}`;
+  }
+  if (cleanToken) {
+    return `${window.location.origin}/?startapp=${encodeURIComponent(cleanToken)}`;
+  }
+  return window.location.href;
+}
+
 export function buildRoomInviteUrl(roomCode: string): string {
   const cleanCode = roomCode.trim().toUpperCase();
   if (typeof window === 'undefined') return `?startapp=${cleanCode}`;
   return `${window.location.origin}?startapp=${encodeURIComponent(cleanCode)}`;
 }
 
-export function shareTelegramRoomInvite(roomCode: string): boolean {
-  const inviteUrl = buildRoomInviteUrl(roomCode);
-  const text = `Сыграем в шашки на PLAYX GAME! Код комнаты: ${roomCode.trim().toUpperCase()}`;
-  const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(inviteUrl)}&text=${encodeURIComponent(text)}`;
+export function shareTelegramTableInvite(
+  inviteUrl: string,
+  roomCode: string,
+  inviteToken?: string | null,
+): boolean {
+  const targetUrl = resolveAbsoluteTableInviteUrl(inviteUrl, inviteToken);
+  const cleanCode = roomCode.trim().toUpperCase();
+  const text = `Приглашаю тебя за мой игровой стол в шашки на PLAYX GAME! Нажми на ссылку, чтобы сразу подключиться к партии (код стола: ${cleanCode}):`;
+  const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(targetUrl)}&text=${encodeURIComponent(text)}`;
 
   try {
     if (runningInsideTelegram && openTelegramLink.isAvailable()) {
@@ -397,10 +467,26 @@ export function shareTelegramRoomInvite(roomCode: string): boolean {
       return true;
     }
   } catch {
-    // Fallback to clipboard
+    // Try native Telegram WebApp bridge below
+  }
+
+  try {
+    const tgWin = window as unknown as {
+      Telegram?: { WebApp?: { openTelegramLink?: (url: string) => void } };
+    };
+    if (runningInsideTelegram && tgWin.Telegram?.WebApp?.openTelegramLink) {
+      tgWin.Telegram.WebApp.openTelegramLink(shareUrl);
+      return true;
+    }
+  } catch {
+    // Fallback to browser share / clipboard
   }
 
   return false;
+}
+
+export function shareTelegramRoomInvite(roomCode: string): boolean {
+  return shareTelegramTableInvite(buildRoomInviteUrl(roomCode), roomCode);
 }
 
 export function openTelegramChannelLink(channelUrl: string): boolean {
@@ -414,4 +500,79 @@ export function openTelegramChannelLink(channelUrl: string): boolean {
   }
   return false;
 }
+
+export function getLaunchReferralCode(): string | null {
+  const extractValid = (raw: string | null | undefined): string | null => {
+    if (!raw || typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    const match = /^ref_([a-zA-Z0-9_-]{2,64})$/i.exec(trimmed);
+    return match ? `ref_${match[1]}` : null;
+  };
+
+  try {
+    const sdkParam = extractValid(initData.startParam());
+    if (sdkParam) return sdkParam;
+  } catch {
+    // Ignore SDK signal read error
+  }
+
+  try {
+    const tgWin = window as unknown as {
+      Telegram?: { WebApp?: { initDataUnsafe?: { start_param?: string } } };
+    };
+    const unsafeParam = extractValid(tgWin.Telegram?.WebApp?.initDataUnsafe?.start_param);
+    if (unsafeParam) return unsafeParam;
+  } catch {
+    // Ignore native WebApp read error
+  }
+
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const candidate =
+      params.get('startapp') ||
+      params.get('tgWebAppStartParam') ||
+      params.get('start') ||
+      params.get('ref');
+    const urlParam = extractValid(candidate);
+    if (urlParam) return urlParam;
+  } catch {
+    // Ignore URL parse error
+  }
+
+  return null;
+}
+
+export function shareTelegramReferralLink(referralLink: string): boolean {
+  const cleanUrl = referralLink.trim();
+  if (!cleanUrl) return false;
+
+  const text =
+    'Присоединяйся ко мне в PLAYX GAME! Играй в шашки, зарабатывай очки и соревнуйся в рейтинге:';
+  const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(cleanUrl)}&text=${encodeURIComponent(text)}`;
+
+  try {
+    if (runningInsideTelegram && openTelegramLink.isAvailable()) {
+      openTelegramLink(shareUrl);
+      return true;
+    }
+  } catch {
+    // Try native Telegram WebApp bridge below
+  }
+
+  try {
+    const tgWin = window as unknown as {
+      Telegram?: { WebApp?: { openTelegramLink?: (url: string) => void } };
+    };
+    if (runningInsideTelegram && tgWin.Telegram?.WebApp?.openTelegramLink) {
+      tgWin.Telegram.WebApp.openTelegramLink(shareUrl);
+      return true;
+    }
+  } catch {
+    // Fallback to browser share / clipboard
+  }
+
+  return false;
+}
+
+
 

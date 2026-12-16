@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Loader2 } from 'lucide-react';
+import { AlertCircle, Loader2, X } from 'lucide-react';
 import { AdminSubscriptionModal } from './components/AdminSubscriptionModal';
 import { BottomNav, type MainTabId } from './components/BottomNav';
 import { FriendsView } from './components/FriendsView';
@@ -11,6 +11,7 @@ import { PlayxHeader } from './components/PlayxHeader';
 import { ProfileView } from './components/ProfileView';
 import { SettingsModal } from './components/SettingsModal';
 import { SubscriptionGateScreen } from './components/SubscriptionGateScreen';
+import { WelcomeModal } from './components/WelcomeModal';
 import {
   CheckersModule,
   type LocalArenaConfig,
@@ -267,6 +268,25 @@ export default function App() {
         </div>
       )}
 
+      {session.roomError && (
+        <div className="mx-auto mt-4 max-w-6xl px-4 sm:px-6" role="alert">
+          <div className="flex items-start justify-between gap-3 rounded-2xl border border-rose-500/45 bg-rose-500/15 px-4 py-3 text-xs font-semibold text-rose-200 shadow-lg">
+            <div className="flex items-start gap-2.5">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+              <span className="leading-relaxed">{session.roomError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={session.clearRoomError}
+              aria-label="Закрыть уведомление"
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-rose-300 transition-colors hover:bg-rose-500/20"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {activeTab === 'home' && (
         <HomeScreen
           profile={session.profile}
@@ -275,7 +295,7 @@ export default function App() {
           pendingRequestsCount={session.pendingRequestsCount}
           onlinePlayers={session.onlinePlayers}
           wsConnected={session.wsConnected}
-          roomError={session.roomError}
+          roomError={null}
           onClearRoomError={session.clearRoomError}
           onJoinMatchmaking={session.joinRandomMatchmaking}
           onCreatePrivateRoom={session.createPrivateRoom}
@@ -413,6 +433,20 @@ export default function App() {
         sessionToken={session.token}
         onClose={() => setAdminModalOpen(false)}
         onConfigChanged={session.verifySubscription}
+      />
+
+      <WelcomeModal
+        open={Boolean(
+          session.profile &&
+            !session.profile.welcomeShown &&
+            !subscriptionBlocked,
+        )}
+        userName={
+          session.profile?.firstName ||
+          session.profile?.displayName ||
+          'Игрок'
+        }
+        onStartGame={session.markWelcomeSeen}
       />
     </div>
   );

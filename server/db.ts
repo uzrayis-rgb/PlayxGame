@@ -14,6 +14,8 @@ import type {
   LeaderboardResponse,
   MatchRecord,
   PlayerSearchResult,
+  ReferralInvitePreview,
+  ReferralStats,
   UserProfile,
 } from '../src/shared/types.ts';
 import type { MoveHistoryEntry, PlayerColor } from '../src/shared/checkersEngine.ts';
@@ -21,6 +23,60 @@ import type { MoveHistoryEntry, PlayerColor } from '../src/shared/checkersEngine
 let pool: Pool | null = null;
 let schemaInitialized = false;
 let schemaInitPromise: Promise<void> | null = null;
+let resolvedBotUsernameCache: string | null = null;
+
+export function setResolvedBotUsername(username: string | null | undefined): void {
+  const clean = typeof username === 'string' ? username.replace(/^@+/, '').trim() : '';
+  if (clean) {
+    resolvedBotUsernameCache = clean;
+  }
+}
+
+export function getEffectiveBotUsername(): string | null {
+  if (resolvedBotUsernameCache) return resolvedBotUsernameCache;
+  const fromEnv = process.env.TELEGRAM_BOT_USERNAME?.replace(/^@+/, '').trim();
+  return fromEnv || null;
+}
+
+export function buildUserReferralCode(
+  playerId: string,
+  telegramId: number | null,
+): string {
+  if (telegramId && telegramId > 0) {
+    return `ref_${telegramId}`;
+  }
+  return `ref_${playerId}`;
+}
+
+export function buildReferralLinkFromCode(
+  referralCode: string,
+  originFallback?: string | null,
+): string {
+  const botUsername = getEffectiveBotUsername();
+  if (botUsername) {
+    return `https://t.me/${encodeURIComponent(botUsername)}?start=${encodeURIComponent(referralCode)}`;
+  }
+  const cleanOrigin = originFallback ? originFallback.replace(/\/+$/, '') : '';
+  if (cleanOrigin) {
+    return `${cleanOrigin}/?startapp=${encodeURIComponent(referralCode)}`;
+  }
+  return `/?startapp=${encodeURIComponent(referralCode)}`;
+}
+
+export function buildTableInviteLink(
+  inviteToken: string,
+  originFallback?: string | null,
+): string {
+  const botUsername = getEffectiveBotUsername();
+  if (botUsername) {
+    return `https://t.me/${encodeURIComponent(botUsername)}?start=${encodeURIComponent(inviteToken)}`;
+  }
+  const cleanOrigin = originFallback ? originFallback.replace(/\/+$/, '') : '';
+  if (cleanOrigin) {
+    return `${cleanOrigin}/?startapp=${encodeURIComponent(inviteToken)}`;
+  }
+  return `/?startapp=${encodeURIComponent(inviteToken)}`;
+}
 
 export function isDatabaseConfigured(): boolean {
   return Boolean(process.env.DATABASE_URL?.trim());
@@ -210,6 +266,44 @@ export async function initDatabase(): Promise<void> {
         checked_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS playx_referrals (
+        id TEXT PRIMARY KEY,
+        referrer_player_id TEXT NOT NULL,
+        referred_player_id TEXT UNIQUE NOT NULL,
+        referred_telegram_id BIGINT UNIQUE,
+        referral_code TEXT NOT NULL,
+        source TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS playx_pending_referrals (
+        telegram_id BIGINT PRIMARY KEY,
+        referrer_player_id TEXT NOT NULL,
+        referral_code TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS playx_game_tables (
+        table_id TEXT PRIMARY KEY,
+        room_code TEXT UNIQUE NOT NULL,
+        invite_token TEXT UNIQUE NOT NULL,
+        game_id TEXT NOT NULL DEFAULT 'checkers',
+        is_private INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL DEFAULT 'waiting',
+        host_player_id TEXT NOT NULL,
+        guest_player_id TEXT,
+        expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS playx_pending_table_invites (
+        telegram_id BIGINT PRIMARY KEY,
+        table_id TEXT NOT NULL,
+        invite_token TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
       CREATE INDEX IF NOT EXISTS idx_playx_users_rating ON playx_users (rating DESC, wins DESC);
       CREATE INDEX IF NOT EXISTS idx_playx_users_username_lower ON playx_users (LOWER(username));
       CREATE INDEX IF NOT EXISTS idx_playx_matches_players ON playx_matches (white_player_id, black_player_id, created_at DESC);
@@ -219,6 +313,9 @@ export async function initDatabase(): Promise<void> {
       CREATE INDEX IF NOT EXISTS idx_playx_friend_req_from ON playx_friend_requests (from_player_id, status, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_playx_notif_player ON playx_notifications (player_id, is_read, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_playx_sub_channels_order ON playx_subscription_channels (sort_order ASC, created_at ASC);
+      CREATE INDEX IF NOT EXISTS idx_playx_referrals_referrer ON playx_referrals (referrer_player_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_playx_game_tables_token ON playx_game_tables (invite_token);
+      CREATE INDEX IF NOT EXISTS idx_playx_game_tables_status ON playx_game_tables (status, expires_at);
     `);
 
     // Safe additive column migrations for pre-existing tables
@@ -227,6 +324,10 @@ export async function initDatabase(): Promise<void> {
       ALTER TABLE playx_users ADD COLUMN IF NOT EXISTS profile_customized INTEGER NOT NULL DEFAULT 0;
       ALTER TABLE playx_users ADD COLUMN IF NOT EXISTS is_telegram_verified INTEGER NOT NULL DEFAULT 0;
       ALTER TABLE playx_users ADD COLUMN IF NOT EXISTS is_bot INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE playx_users ADD COLUMN IF NOT EXISTS first_name TEXT NOT NULL DEFAULT '';
+      ALTER TABLE playx_users ADD COLUMN IF NOT EXISTS welcome_shown INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE playx_users ADD COLUMN IF NOT EXISTS welcome_shown_at TEXT;
+      ALTER TABLE playx_users ADD COLUMN IF NOT EXISTS referred_by_player_id TEXT;
     `);
 
     // Ensure subscription_settings row exists without ever hardcoding or overwriting channels
@@ -235,6 +336,14 @@ export async function initDatabase(): Promise<void> {
       `INSERT INTO playx_subscription_settings (id, enabled, required_count, updated_at)
        VALUES (1, 1, 1, $1)
        ON CONFLICT (id) DO NOTHING`,
+      [seedNow],
+    );
+
+    // Any in-memory game tables from a prior process lifecycle are no longer active in RAM
+    await db.query(
+      `UPDATE playx_game_tables
+       SET status = 'expired', updated_at = $1
+       WHERE status IN ('waiting', 'playing')`,
       [seedNow],
     );
 
@@ -252,12 +361,15 @@ interface UserRow {
   public_id: string;
   telegram_id: string | number | null;
   username: string;
+  first_name: string;
   display_name: string;
   bio: string;
   avatar_url: string | null;
   profile_customized: number;
   is_telegram_verified: number;
   is_bot: number;
+  welcome_shown: number;
+  referred_by_player_id: string | null;
   rating: number;
   total_games: number;
   wins: number;
@@ -422,26 +534,79 @@ export function computeUserAchievements(
   ];
 }
 
+export async function getReferralStats(playerId: string): Promise<ReferralStats> {
+  const db = getPool();
+  const [countsRes, recentRes] = await Promise.all([
+    db.query<{ total_cnt: string | number; verified_cnt: string | number }>(
+      `SELECT
+         COUNT(*) AS total_cnt,
+         COUNT(*) FILTER (WHERE u.is_telegram_verified = 1) AS verified_cnt
+       FROM playx_referrals r
+       JOIN playx_users u ON u.player_id = r.referred_player_id
+       WHERE r.referrer_player_id = $1
+         AND u.is_bot = 0`,
+      [playerId],
+    ),
+    db.query<{
+      display_name: string;
+      username: string;
+      avatar_url: string | null;
+      created_at: string;
+    }>(
+      `SELECT u.display_name, u.username, u.avatar_url, r.created_at
+       FROM playx_referrals r
+       JOIN playx_users u ON u.player_id = r.referred_player_id
+       WHERE r.referrer_player_id = $1
+         AND u.is_bot = 0
+       ORDER BY r.created_at DESC
+       LIMIT 10`,
+      [playerId],
+    ),
+  ]);
+
+  const recentInvites: ReferralInvitePreview[] = recentRes.rows.map((r) => ({
+    displayName: r.display_name,
+    username: r.username,
+    avatarUrl: r.avatar_url,
+    joinedAt: r.created_at,
+  }));
+
+  return {
+    totalInvited: Number(countsRes.rows[0]?.total_cnt ?? 0),
+    verifiedInvited: Number(countsRes.rows[0]?.verified_cnt ?? 0),
+    recentInvites,
+  };
+}
+
 async function rowToUserProfile(
   row: UserRow,
   isTelegramVerified?: boolean,
 ): Promise<UserProfile> {
   const winRate =
     row.total_games > 0 ? Math.round((row.wins / row.total_games) * 100) : 0;
-  const [globalRank, friendIds] = await Promise.all([
+  const telegramId = parseTelegramId(row.telegram_id);
+  const [globalRank, friendIds, referralStats] = await Promise.all([
     getUserGlobalRank(row.player_id),
     getFriendIds(row.player_id),
+    getReferralStats(row.player_id),
   ]);
   const verified =
     typeof isTelegramVerified === 'boolean'
       ? isTelegramVerified && Number(row.is_telegram_verified) === 1
       : Number(row.is_telegram_verified) === 1;
 
+  const referralCode = buildUserReferralCode(row.player_id, telegramId);
+  const firstName =
+    (row.first_name ?? '').trim() ||
+    row.display_name.split(/\s+/)[0] ||
+    row.username;
+
   return {
     playerId: row.player_id,
     publicId: row.public_id,
-    telegramId: parseTelegramId(row.telegram_id),
+    telegramId,
     username: row.username,
+    firstName,
     displayName: row.display_name,
     bio: row.bio ?? '',
     avatarUrl: row.avatar_url,
@@ -455,6 +620,11 @@ async function rowToUserProfile(
     bestStreak: row.best_streak,
     currentStreak: row.current_streak,
     isTelegramVerified: verified,
+    welcomeShown: Number(row.welcome_shown) === 1,
+    referralCode,
+    referralLink: buildReferralLinkFromCode(referralCode),
+    referredByPlayerId: row.referred_by_player_id ?? null,
+    referralStats,
     achievements: computeUserAchievements(row, friendIds.length),
   };
 }
@@ -469,96 +639,366 @@ function makePublicId(playerId: string): string {
   return `PX-${num}`;
 }
 
+export function normalizeReferralCodeInput(
+  rawCode: unknown,
+): { normalizedCode: string; token: string } | null {
+  if (typeof rawCode !== 'string') return null;
+  const trimmed = rawCode.trim();
+  const match = /^ref_([a-zA-Z0-9_-]{2,64})$/i.exec(trimmed);
+  if (!match) return null;
+  const token = match[1];
+  return {
+    normalizedCode: `ref_${token}`,
+    token,
+  };
+}
+
+async function resolveReferrerPlayerIdInExecutor(
+  executor: Pick<PoolClient, 'query'> | Pool,
+  rawCode: unknown,
+  excludePlayerId?: string,
+  excludeTelegramId?: number | null,
+): Promise<{ referrerPlayerId: string; referralCode: string } | null> {
+  const parsed = normalizeReferralCodeInput(rawCode);
+  if (!parsed) return null;
+
+  const numericId = /^\d{1,18}$/.test(parsed.token) ? Number(parsed.token) : null;
+  const candidatePlayerIds = Array.from(
+    new Set(
+      numericId
+        ? [parsed.token, `tg_${numericId}`]
+        : [parsed.token],
+    ),
+  );
+
+  const { rows } = await executor.query<{
+    player_id: string;
+    telegram_id: string | number | null;
+    is_bot: number;
+  }>(
+    `SELECT player_id, telegram_id, is_bot
+     FROM playx_users
+     WHERE is_bot = 0
+       AND player_id NOT LIKE 'bot\\_%' ESCAPE '\\'
+       AND (
+         player_id = ANY($1::text[])
+         OR ($2::bigint IS NOT NULL AND telegram_id = $2::bigint)
+       )
+     LIMIT 1`,
+    [candidatePlayerIds, numericId && Number.isSafeInteger(numericId) ? numericId : null],
+  );
+
+  const referrer = rows[0];
+  if (!referrer) return null;
+
+  const referrerTgId = parseTelegramId(referrer.telegram_id);
+  if (excludePlayerId && referrer.player_id === excludePlayerId) {
+    return null;
+  }
+  if (
+    excludeTelegramId &&
+    referrerTgId !== null &&
+    referrerTgId === excludeTelegramId
+  ) {
+    return null;
+  }
+
+  return {
+    referrerPlayerId: referrer.player_id,
+    referralCode: parsed.normalizedCode,
+  };
+}
+
+export async function recordPendingTelegramReferral(params: {
+  telegramId: number;
+  rawCode: string;
+}): Promise<{
+  status: 'recorded' | 'existing_user' | 'invalid_or_self';
+  referrerPlayerId?: string;
+}> {
+  if (!Number.isSafeInteger(params.telegramId) || params.telegramId <= 0) {
+    return { status: 'invalid_or_self' };
+  }
+
+  const db = getPool();
+  const tgPlayerId = `tg_${params.telegramId}`;
+
+  // Never attribute existing registered users as new referrals
+  const existingRes = await db.query<{ player_id: string }>(
+    `SELECT player_id
+     FROM playx_users
+     WHERE player_id = $1 OR telegram_id = $2
+     LIMIT 1`,
+    [tgPlayerId, params.telegramId],
+  );
+  if (existingRes.rows.length > 0) {
+    return { status: 'existing_user' };
+  }
+
+  const resolved = await resolveReferrerPlayerIdInExecutor(
+    db,
+    params.rawCode,
+    tgPlayerId,
+    params.telegramId,
+  );
+  if (!resolved) {
+    return { status: 'invalid_or_self' };
+  }
+
+  const now = new Date().toISOString();
+  await db.query(
+    `INSERT INTO playx_pending_referrals (telegram_id, referrer_player_id, referral_code, created_at)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (telegram_id) DO NOTHING`,
+    [params.telegramId, resolved.referrerPlayerId, resolved.referralCode, now],
+  );
+
+  return { status: 'recorded', referrerPlayerId: resolved.referrerPlayerId };
+}
+
 export async function upsertUser(input: {
   playerId: string;
   telegramId: number | null;
   username: string;
+  firstName: string;
   displayName: string;
   avatarUrl: string | null;
   isTelegramVerified: boolean;
+  referralCode?: string | null;
+  onReferralCreated?: (
+    referrerPlayerId: string,
+    notification: AppNotification,
+  ) => void;
 }): Promise<UserProfile> {
-  const db = getPool();
   const now = new Date().toISOString();
   const verifiedInt = input.isTelegramVerified ? 1 : 0;
+  const cleanFirstName = input.firstName.trim().slice(0, 64);
 
-  const existingRes = await db.query<UserRow>(
-    'SELECT * FROM playx_users WHERE player_id = $1',
-    [input.playerId],
-  );
-  const existing = existingRes.rows[0];
+  type CreatedReferralEvent = {
+    referrerPlayerId: string;
+    notification: AppNotification;
+  };
 
-  if (existing) {
-    if (existing.profile_customized) {
-      await db.query(
-        `UPDATE playx_users
-         SET telegram_id = COALESCE($1, telegram_id),
-             is_telegram_verified = CASE WHEN $2 = 1 THEN 1 ELSE is_telegram_verified END,
-             updated_at = $3
-         WHERE player_id = $4`,
-        [input.telegramId, verifiedInt, now, input.playerId],
+  const { userRow, createdReferralEvent } = await withTransaction<{
+    userRow: UserRow;
+    createdReferralEvent: CreatedReferralEvent | null;
+  }>(async (client) => {
+    let createdReferralEventInner: CreatedReferralEvent | null = null;
+    const existingRes = await client.query<UserRow>(
+      'SELECT * FROM playx_users WHERE player_id = $1 FOR UPDATE',
+      [input.playerId],
+    );
+    const existing = existingRes.rows[0];
+
+    if (existing) {
+      // Existing user: never attribute as a new referral and preserve welcome_shown state
+      if (input.telegramId) {
+        await client.query(
+          'DELETE FROM playx_pending_referrals WHERE telegram_id = $1',
+          [input.telegramId],
+        );
+      }
+
+      if (existing.profile_customized) {
+        await client.query(
+          `UPDATE playx_users
+           SET telegram_id = COALESCE($1, telegram_id),
+               first_name = CASE WHEN $2 <> '' THEN $2 ELSE first_name END,
+               is_telegram_verified = CASE WHEN $3 = 1 THEN 1 ELSE is_telegram_verified END,
+               updated_at = $4
+           WHERE player_id = $5`,
+          [input.telegramId, cleanFirstName, verifiedInt, now, input.playerId],
+        );
+      } else {
+        await client.query(
+          `UPDATE playx_users
+           SET username = $1,
+               first_name = CASE WHEN $2 <> '' THEN $2 ELSE first_name END,
+               display_name = $3,
+               avatar_url = COALESCE(avatar_url, $4),
+               telegram_id = COALESCE($5, telegram_id),
+               is_telegram_verified = CASE WHEN $6 = 1 THEN 1 ELSE is_telegram_verified END,
+               updated_at = $7
+           WHERE player_id = $8`,
+          [
+            input.username,
+            cleanFirstName,
+            input.displayName,
+            input.avatarUrl,
+            input.telegramId,
+            verifiedInt,
+            now,
+            input.playerId,
+          ],
+        );
+      }
+
+      const updatedRes = await client.query<UserRow>(
+        'SELECT * FROM playx_users WHERE player_id = $1',
+        [input.playerId],
       );
-    } else {
-      await db.query(
-        `UPDATE playx_users
-         SET username = $1,
-             display_name = $2,
-             avatar_url = COALESCE(avatar_url, $3),
-             telegram_id = COALESCE($4, telegram_id),
-             is_telegram_verified = CASE WHEN $5 = 1 THEN 1 ELSE is_telegram_verified END,
-             updated_at = $6
-         WHERE player_id = $7`,
-        [
-          input.username,
-          input.displayName,
-          input.avatarUrl,
-          input.telegramId,
-          verifiedInt,
-          now,
+      return { userRow: updatedRes.rows[0], createdReferralEvent: null };
+    }
+
+    // Brand-new user registration: determine optional referral attribution once
+    let referralCandidate: string | null = input.referralCode ?? null;
+    let referralSource = 'startapp_link';
+
+    if (!referralCandidate && input.telegramId) {
+      const pendingRes = await client.query<{
+        referral_code: string;
+        referrer_player_id: string;
+      }>(
+        'SELECT referral_code, referrer_player_id FROM playx_pending_referrals WHERE telegram_id = $1',
+        [input.telegramId],
+      );
+      if (pendingRes.rows[0]) {
+        referralCandidate = pendingRes.rows[0].referral_code;
+        referralSource = 'bot_start';
+      }
+    }
+
+    const resolvedReferral = referralCandidate
+      ? await resolveReferrerPlayerIdInExecutor(
+          client,
+          referralCandidate,
           input.playerId,
+          input.telegramId,
+        )
+      : null;
+
+    let publicId = makePublicId(input.playerId);
+    const conflictRes = await client.query(
+      'SELECT 1 FROM playx_users WHERE public_id = $1',
+      [publicId],
+    );
+    if (conflictRes.rows.length > 0) {
+      publicId = `PX-${Math.floor(100000 + Math.random() * 899999)}`;
+    }
+
+    await client.query(
+      `INSERT INTO playx_users (
+        player_id, public_id, telegram_id, username, first_name, display_name, bio, avatar_url, profile_customized,
+        is_telegram_verified, is_bot, welcome_shown, referred_by_player_id,
+        rating, total_games, wins, losses, draws, best_streak, current_streak, created_at, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, '', $7, 0, $8, 0, 0, $9, 1200, 0, 0, 0, 0, 0, 0, $10, $11)`,
+      [
+        input.playerId,
+        publicId,
+        input.telegramId,
+        input.username,
+        cleanFirstName || input.displayName,
+        input.displayName,
+        input.avatarUrl,
+        verifiedInt,
+        resolvedReferral?.referrerPlayerId ?? null,
+        now,
+        now,
+      ],
+    );
+
+    if (resolvedReferral) {
+      const referralId = `ref_${crypto.randomUUID()}`;
+      const insertRefRes = await client.query<{ id: string }>(
+        `INSERT INTO playx_referrals (
+          id, referrer_player_id, referred_player_id, referred_telegram_id, referral_code, source, created_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+        ON CONFLICT DO NOTHING
+        RETURNING id`,
+        [
+          referralId,
+          resolvedReferral.referrerPlayerId,
+          input.playerId,
+          input.telegramId,
+          resolvedReferral.referralCode,
+          referralSource,
+          now,
         ],
+      );
+
+      if (insertRefRes.rows.length > 0) {
+        const notifId = `ntf_${crypto.randomUUID()}`;
+        const notifTitle = 'Новый друг по приглашению!';
+        const notifMessage = `${input.displayName} зарегистрировался в PLAYX GAME по вашей ссылке.`;
+        const notifData = {
+          fromPlayerId: input.playerId,
+          fromDisplayName: input.displayName,
+        };
+        await client.query(
+          `INSERT INTO playx_notifications (id, player_id, type, title, message, data_json, is_read, created_at)
+           VALUES ($1, $2, 'system', $3, $4, $5, 0, $6)`,
+          [
+            notifId,
+            resolvedReferral.referrerPlayerId,
+            notifTitle,
+            notifMessage,
+            JSON.stringify(notifData),
+            now,
+          ],
+        );
+        createdReferralEventInner = {
+          referrerPlayerId: resolvedReferral.referrerPlayerId,
+          notification: {
+            id: notifId,
+            type: 'system',
+            title: notifTitle,
+            message: notifMessage,
+            read: false,
+            createdAt: now,
+            data: notifData,
+          },
+        };
+      }
+    }
+
+    if (input.telegramId) {
+      await client.query(
+        'DELETE FROM playx_pending_referrals WHERE telegram_id = $1',
+        [input.telegramId],
       );
     }
 
-    const updatedRes = await db.query<UserRow>(
+    const createdRes = await client.query<UserRow>(
       'SELECT * FROM playx_users WHERE player_id = $1',
       [input.playerId],
     );
-    return rowToUserProfile(updatedRes.rows[0], input.isTelegramVerified);
+    return {
+      userRow: createdRes.rows[0],
+      createdReferralEvent: createdReferralEventInner,
+    };
+  });
+
+  if (createdReferralEvent && input.onReferralCreated) {
+    input.onReferralCreated(
+      createdReferralEvent.referrerPlayerId,
+      createdReferralEvent.notification,
+    );
   }
 
-  let publicId = makePublicId(input.playerId);
-  const conflictRes = await db.query(
-    'SELECT 1 FROM playx_users WHERE public_id = $1',
-    [publicId],
-  );
-  if (conflictRes.rows.length > 0) {
-    publicId = `PX-${Math.floor(100000 + Math.random() * 899999)}`;
-  }
+  return rowToUserProfile(userRow, input.isTelegramVerified);
+}
 
-  await db.query(
-    `INSERT INTO playx_users (
-      player_id, public_id, telegram_id, username, display_name, bio, avatar_url, profile_customized,
-      is_telegram_verified, is_bot,
-      rating, total_games, wins, losses, draws, best_streak, current_streak, created_at, updated_at
-    ) VALUES ($1, $2, $3, $4, $5, '', $6, 0, $7, 0, 1200, 0, 0, 0, 0, 0, 0, $8, $9)`,
-    [
-      input.playerId,
-      publicId,
-      input.telegramId,
-      input.username,
-      input.displayName,
-      input.avatarUrl,
-      verifiedInt,
-      now,
-      now,
-    ],
+export async function markWelcomeShown(
+  playerId: string,
+  isTelegramVerified?: boolean,
+): Promise<UserProfile> {
+  const now = new Date().toISOString();
+  await getPool().query(
+    `UPDATE playx_users
+     SET welcome_shown = 1,
+         welcome_shown_at = COALESCE(welcome_shown_at, $1),
+         updated_at = $1
+     WHERE player_id = $2`,
+    [now, playerId],
   );
-
-  const createdRes = await db.query<UserRow>(
+  const { rows } = await getPool().query<UserRow>(
     'SELECT * FROM playx_users WHERE player_id = $1',
-    [input.playerId],
+    [playerId],
   );
-  return rowToUserProfile(createdRes.rows[0], input.isTelegramVerified);
+  if (!rows[0]) {
+    throw new Error('Профиль игрока не найден');
+  }
+  return rowToUserProfile(rows[0], isTelegramVerified);
 }
 
 export async function getUserById(
@@ -2064,4 +2504,215 @@ export async function isPlayerSubscriptionSatisfied(
   } catch {
     return false;
   }
+}
+
+export interface GameTableDbRecord {
+  tableId: string;
+  roomCode: string;
+  inviteToken: string;
+  gameId: string;
+  isPrivate: boolean;
+  status: 'waiting' | 'playing' | 'finished' | 'cancelled' | 'expired';
+  hostPlayerId: string;
+  guestPlayerId: string | null;
+  expiresAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export function normalizeGameInviteToken(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  const match = /^(game_[a-zA-Z0-9_-]{6,58})$/i.exec(trimmed);
+  return match ? match[1] : null;
+}
+
+export async function createGameTableRecord(input: {
+  tableId: string;
+  roomCode: string;
+  inviteToken: string;
+  gameId?: string;
+  isPrivate: boolean;
+  status: 'waiting' | 'playing';
+  hostPlayerId: string;
+  guestPlayerId: string | null;
+  expiresAt: string;
+}): Promise<void> {
+  const now = new Date().toISOString();
+  await getPool().query(
+    `INSERT INTO playx_game_tables (
+      table_id, room_code, invite_token, game_id, is_private, status,
+      host_player_id, guest_player_id, expires_at, created_at, updated_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+    ON CONFLICT (table_id) DO UPDATE SET
+      status = EXCLUDED.status,
+      guest_player_id = EXCLUDED.guest_player_id,
+      expires_at = EXCLUDED.expires_at,
+      updated_at = EXCLUDED.updated_at`,
+    [
+      input.tableId,
+      input.roomCode,
+      input.inviteToken,
+      input.gameId ?? 'checkers',
+      input.isPrivate ? 1 : 0,
+      input.status,
+      input.hostPlayerId,
+      input.guestPlayerId,
+      input.expiresAt,
+      now,
+      now,
+    ],
+  );
+}
+
+export async function updateGameTableStatus(input: {
+  tableId: string;
+  status: 'waiting' | 'playing' | 'finished' | 'cancelled' | 'expired';
+  guestPlayerId?: string | null;
+}): Promise<void> {
+  const now = new Date().toISOString();
+  if (input.guestPlayerId !== undefined) {
+    await getPool().query(
+      `UPDATE playx_game_tables
+       SET status = $1, guest_player_id = $2, updated_at = $3
+       WHERE table_id = $4`,
+      [input.status, input.guestPlayerId, now, input.tableId],
+    );
+  } else {
+    await getPool().query(
+      `UPDATE playx_game_tables
+       SET status = $1, updated_at = $2
+       WHERE table_id = $3`,
+      [input.status, now, input.tableId],
+    );
+  }
+}
+
+function rowToGameTableRecord(row: {
+  table_id: string;
+  room_code: string;
+  invite_token: string;
+  game_id: string;
+  is_private: number;
+  status: string;
+  host_player_id: string;
+  guest_player_id: string | null;
+  expires_at: string;
+  created_at: string;
+  updated_at: string;
+}): GameTableDbRecord {
+  const status =
+    row.status === 'waiting' ||
+    row.status === 'playing' ||
+    row.status === 'finished' ||
+    row.status === 'cancelled' ||
+    row.status === 'expired'
+      ? row.status
+      : 'expired';
+  return {
+    tableId: row.table_id,
+    roomCode: row.room_code,
+    inviteToken: row.invite_token,
+    gameId: row.game_id,
+    isPrivate: Boolean(row.is_private),
+    status,
+    hostPlayerId: row.host_player_id,
+    guestPlayerId: row.guest_player_id,
+    expiresAt: row.expires_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export async function getGameTableByInviteToken(
+  rawToken: string,
+): Promise<GameTableDbRecord | null> {
+  const token = normalizeGameInviteToken(rawToken);
+  if (!token) return null;
+  const { rows } = await getPool().query<{
+    table_id: string;
+    room_code: string;
+    invite_token: string;
+    game_id: string;
+    is_private: number;
+    status: string;
+    host_player_id: string;
+    guest_player_id: string | null;
+    expires_at: string;
+    created_at: string;
+    updated_at: string;
+  }>(
+    `SELECT * FROM playx_game_tables WHERE LOWER(invite_token) = LOWER($1) LIMIT 1`,
+    [token],
+  );
+  return rows[0] ? rowToGameTableRecord(rows[0]) : null;
+}
+
+export async function getGameTableByRoomCode(
+  rawCode: string,
+): Promise<GameTableDbRecord | null> {
+  const clean = rawCode.trim().toUpperCase();
+  if (!clean) return null;
+  const { rows } = await getPool().query<{
+    table_id: string;
+    room_code: string;
+    invite_token: string;
+    game_id: string;
+    is_private: number;
+    status: string;
+    host_player_id: string;
+    guest_player_id: string | null;
+    expires_at: string;
+    created_at: string;
+    updated_at: string;
+  }>(
+    `SELECT * FROM playx_game_tables WHERE UPPER(room_code) = $1 ORDER BY created_at DESC LIMIT 1`,
+    [clean],
+  );
+  return rows[0] ? rowToGameTableRecord(rows[0]) : null;
+}
+
+export async function recordPendingTelegramTableInvite(params: {
+  telegramId: number;
+  tableId: string;
+  inviteToken: string;
+}): Promise<void> {
+  if (!Number.isSafeInteger(params.telegramId) || params.telegramId <= 0) return;
+  const now = new Date().toISOString();
+  await getPool().query(
+    `INSERT INTO playx_pending_table_invites (telegram_id, table_id, invite_token, created_at)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (telegram_id) DO UPDATE SET
+       table_id = EXCLUDED.table_id,
+       invite_token = EXCLUDED.invite_token,
+       created_at = EXCLUDED.created_at`,
+    [params.telegramId, params.tableId, params.inviteToken, now],
+  );
+}
+
+export async function consumePendingTelegramTableInvite(
+  telegramId: number | null,
+): Promise<{ tableId: string; inviteToken: string } | null> {
+  if (!telegramId || !Number.isSafeInteger(telegramId) || telegramId <= 0) {
+    return null;
+  }
+  const db = getPool();
+  const { rows } = await db.query<{
+    table_id: string;
+    invite_token: string;
+    created_at: string;
+  }>(
+    `DELETE FROM playx_pending_table_invites
+     WHERE telegram_id = $1
+     RETURNING table_id, invite_token, created_at`,
+    [telegramId],
+  );
+  const row = rows[0];
+  if (!row) return null;
+  // Expire stale pending deep links older than 15 minutes
+  const ageMs = Date.now() - Date.parse(row.created_at);
+  if (Number.isFinite(ageMs) && ageMs > 15 * 60 * 1000) {
+    return null;
+  }
+  return { tableId: row.table_id, inviteToken: row.invite_token };
 }

@@ -19,8 +19,11 @@ import {
   type AuthenticatedRequest,
 } from './server/auth.ts';
 import {
+  buildReferralLinkFromCode,
+  buildTableInviteLink,
   checkDatabaseHealth,
   claimAdminPasswordHash,
+  consumePendingTelegramTableInvite,
   createSubscriptionChannel,
   deleteChannelLogoByUrl,
   deleteSubscriptionChannel,
@@ -41,6 +44,7 @@ import {
   isDatabaseConfigured,
   isPlayerSubscriptionSatisfied,
   markNotificationsRead,
+  markWelcomeShown,
   removeFriend,
   replacePrimarySubscriptionChannel,
   respondToFriendRequest,
@@ -68,12 +72,18 @@ import {
 } from './server/multiplayer.ts';
 import {
   checkBotAdminPermissionsOnChannels,
+  ensureTelegramBotWebhook,
   evaluatePlayerSubscription,
+  getBotPublicIdentity,
+  handleTelegramWebhookUpdate,
   resolveTelegramChannelMetadata,
+  verifyTelegramWebhookSecret,
 } from './server/telegramBot.ts';
 import type {
   CheckersDifficulty,
   LeaderboardCategory,
+  OnlineCheckersRoomState,
+  UserProfile,
   WsClientMessage,
 } from './src/shared/types.ts';
 
@@ -82,6 +92,39 @@ const PORT =
   process.env.NGINX_PORT && process.env.DEFAULT_APP_PORT
     ? Number(process.env.DEFAULT_APP_PORT) || 3000
     : Number(process.env.PORT) || 3000;
+
+function getRequestOrigin(req: express.Request): string | null {
+  const host = req.get('x-forwarded-host') || req.get('host');
+  if (!host) return null;
+  const protoHeader = req.get('x-forwarded-proto') || req.protocol || 'https';
+  const proto = protoHeader.split(',')[0]?.trim() || 'https';
+  return `${proto}://${host}`;
+}
+
+async function enrichProfileReferralLink(
+  profile: UserProfile,
+  req: express.Request,
+): Promise<UserProfile> {
+  await getBotPublicIdentity();
+  return {
+    ...profile,
+    referralLink: buildReferralLinkFromCode(
+      profile.referralCode,
+      getRequestOrigin(req),
+    ),
+  };
+}
+
+function enrichActiveRoomLinks(
+  room: OnlineCheckersRoomState | null,
+  req: express.Request,
+): OnlineCheckersRoomState | null {
+  if (!room) return null;
+  return {
+    ...room,
+    inviteUrl: buildTableInviteLink(room.inviteToken, getRequestOrigin(req)),
+  };
+}
 
 function detectSafeImageFormat(buf: Buffer): {
   ext: 'png' | 'jpg' | 'webp';
@@ -176,6 +219,27 @@ async function bootstrapServer() {
     }
   });
 
+  // Telegram Bot Webhook for /start ref_<USER_ID> attribution & Mini App launch button
+  app.post('/api/telegram/webhook', async (req, res) => {
+    try {
+      if (!process.env.TELEGRAM_BOT_TOKEN?.trim()) {
+        res.status(503).json({ ok: false, error: 'Bot token not configured' });
+        return;
+      }
+      const secretHeader = req.headers['x-telegram-bot-api-secret-token'];
+      if (!verifyTelegramWebhookSecret(secretHeader)) {
+        res.status(401).json({ ok: false, error: 'Unauthorized webhook' });
+        return;
+      }
+
+      await handleTelegramWebhookUpdate(req.body ?? {}, getRequestOrigin(req));
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Telegram webhook error:', err);
+      res.status(500).json({ ok: false });
+    }
+  });
+
   // 1. Telegram / Guest Auth & Session Bootstrap + Subscription Verification
   app.post('/api/auth/telegram', async (req, res) => {
     try {
@@ -191,7 +255,18 @@ async function bootstrapServer() {
             : undefined,
       });
 
-      const profile = await upsertUser(identity);
+      const referralCode =
+        typeof body.referralCode === 'string' ? body.referralCode.trim() : null;
+
+      await getBotPublicIdentity();
+      const rawProfile = await upsertUser({
+        ...identity,
+        referralCode,
+        onReferralCreated: (referrerPlayerId, notification) => {
+          pushNotificationToPlayer(referrerPlayerId, notification);
+        },
+      });
+      const profile = await enrichProfileReferralLink(rawProfile, req);
       const token = signSessionToken({
         playerId: profile.playerId,
         telegramId: profile.telegramId,
@@ -220,6 +295,11 @@ async function bootstrapServer() {
         getUnreadNotificationsCount(profile.playerId),
       ]);
 
+      const pendingGameInvite =
+        !activeRoom && profile.telegramId
+          ? await consumePendingTelegramTableInvite(profile.telegramId)
+          : null;
+
       res.json({
         token,
         profile,
@@ -227,7 +307,8 @@ async function bootstrapServer() {
         leaderboard,
         history,
         onlinePlayers: getOnlinePlayersCount(),
-        activeRoom,
+        activeRoom: enrichActiveRoomLinks(activeRoom, req),
+        pendingGameInviteToken: pendingGameInvite?.inviteToken ?? null,
         friendsCount: friendIds.length,
         pendingRequestsCount,
         unreadNotificationsCount,
@@ -245,14 +326,15 @@ async function bootstrapServer() {
     async (req: AuthenticatedRequest, res) => {
       try {
         const session = req.authSession!;
-        const profile = await getUserById(
+        const rawProfile = await getUserById(
           session.playerId,
           session.isTelegramVerified,
         );
-        if (!profile) {
+        if (!rawProfile) {
           res.status(404).json({ error: 'Профиль игрока не найден' });
           return;
         }
+        const profile = await enrichProfileReferralLink(rawProfile, req);
 
         const [
           subscriptionStatus,
@@ -276,13 +358,19 @@ async function bootstrapServer() {
           getUnreadNotificationsCount(profile.playerId),
         ]);
 
+        const pendingGameInvite =
+          !activeRoom && profile.telegramId
+            ? await consumePendingTelegramTableInvite(profile.telegramId)
+            : null;
+
         res.json({
           profile,
           subscriptionStatus,
           leaderboard,
           history,
           onlinePlayers: getOnlinePlayersCount(),
-          activeRoom,
+          activeRoom: enrichActiveRoomLinks(activeRoom, req),
+          pendingGameInviteToken: pendingGameInvite?.inviteToken ?? null,
           friendsCount: friendIds.length,
           pendingRequestsCount,
           unreadNotificationsCount,
@@ -636,7 +724,7 @@ async function bootstrapServer() {
       const session = req.authSession!;
       try {
         const body = req.body ?? {};
-        const profile = await updateUserProfile(
+        const updated = await updateUserProfile(
           session.playerId,
           session.isTelegramVerified,
           {
@@ -646,11 +734,35 @@ async function bootstrapServer() {
             avatarUrl: body.avatarUrl,
           },
         );
+        const profile = await enrichProfileReferralLink(updated, req);
         res.json({ profile });
       } catch (err) {
         res.status(400).json({
           error:
             err instanceof Error ? err.message : 'Не удалось обновить профиль',
+        });
+      }
+    },
+  );
+
+  app.post(
+    '/api/profile/welcome-seen',
+    requireAuthMiddleware,
+    async (req: AuthenticatedRequest, res) => {
+      const session = req.authSession!;
+      try {
+        const updated = await markWelcomeShown(
+          session.playerId,
+          session.isTelegramVerified,
+        );
+        const profile = await enrichProfileReferralLink(updated, req);
+        res.json({ profile });
+      } catch (err) {
+        res.status(400).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Не удалось сохранить статус приветствия',
         });
       }
     },
@@ -911,12 +1023,15 @@ async function bootstrapServer() {
           from,
           to,
         );
-        const [profile, history] = await Promise.all([
+        const [rawProfile, history] = await Promise.all([
           getUserById(session.playerId, session.isTelegramVerified),
           result.session.finished
             ? getPlayerMatchHistory(session.playerId, 25)
             : Promise.resolve(undefined),
         ]);
+        const profile = rawProfile
+          ? await enrichProfileReferralLink(rawProfile, req)
+          : null;
         res.json({
           board: result.session.board,
           currentTurn: result.session.currentTurn,
@@ -954,10 +1069,13 @@ async function bootstrapServer() {
       }
       try {
         const result = await resignBotMatchSession(sessionId, session.playerId);
-        const [profile, history] = await Promise.all([
+        const [rawProfile, history] = await Promise.all([
           getUserById(session.playerId, session.isTelegramVerified),
           getPlayerMatchHistory(session.playerId, 25),
         ]);
+        const profile = rawProfile
+          ? await enrichProfileReferralLink(rawProfile, req)
+          : null;
         res.json({
           winner: result.winner,
           winReason: result.winReason,
@@ -1106,6 +1224,7 @@ async function bootstrapServer() {
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`PLAYX GAME server running at http://0.0.0.0:${PORT}`);
+    ensureTelegramBotWebhook().catch(() => {});
   });
 }
 

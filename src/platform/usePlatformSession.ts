@@ -16,6 +16,8 @@ import type {
   WsServerMessage,
 } from '../shared/types';
 import {
+  getLaunchGameInviteToken,
+  getLaunchReferralCode,
   getLaunchStartRoomCode,
   getTelegramAuthPayload,
   triggerHaptic,
@@ -90,6 +92,9 @@ export function usePlatformSession() {
   const reconnectAttemptRef = useRef(0);
   const preOpenFailuresRef = useRef(0);
   const launchedInviteProcessedRef = useRef(false);
+  const pendingTableInviteTokenRef = useRef<string | null>(
+    getLaunchGameInviteToken(),
+  );
   const activeRoomIdRef = useRef<string | null>(null);
   const wasSearchingRef = useRef(false);
   const pendingActionRef = useRef<WsClientMessage | null>(null);
@@ -248,6 +253,14 @@ export function usePlatformSession() {
       });
       if (!res.ok) return;
       const data = await res.json();
+      if (
+        typeof data.pendingGameInviteToken === 'string' &&
+        data.pendingGameInviteToken &&
+        !pendingTableInviteTokenRef.current
+      ) {
+        pendingTableInviteTokenRef.current = data.pendingGameInviteToken;
+        launchedInviteProcessedRef.current = false;
+      }
       setState((prev) => ({
         ...prev,
         profile: data.profile ?? prev.profile,
@@ -283,7 +296,10 @@ export function usePlatformSession() {
 
   const reauthenticateToken = useCallback(async (): Promise<string | null> => {
     try {
-      const payload = getTelegramAuthPayload();
+      const payload = {
+        ...getTelegramAuthPayload(),
+        referralCode: getLaunchReferralCode(),
+      };
       const res = await fetch('/api/auth/telegram', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -292,6 +308,14 @@ export function usePlatformSession() {
       if (!res.ok) return null;
       const data = await res.json();
       tokenRef.current = data.token;
+      if (
+        typeof data.pendingGameInviteToken === 'string' &&
+        data.pendingGameInviteToken &&
+        !pendingTableInviteTokenRef.current
+      ) {
+        pendingTableInviteTokenRef.current = data.pendingGameInviteToken;
+        launchedInviteProcessedRef.current = false;
+      }
       setState((prev) => ({
         ...prev,
         authError: null,
@@ -422,17 +446,6 @@ export function usePlatformSession() {
           );
         } else {
           pendingMoveRef.current = null;
-        }
-
-        // Auto-join invited room code from Telegram startapp param once connected
-        if (!launchedInviteProcessedRef.current) {
-          launchedInviteProcessedRef.current = true;
-          const inviteCode = getLaunchStartRoomCode();
-          if (inviteCode) {
-            ws.send(
-              JSON.stringify({ type: 'JOIN_PRIVATE_ROOM', roomCode: inviteCode }),
-            );
-          }
         }
       };
 
@@ -695,7 +708,10 @@ export function usePlatformSession() {
 
     async function authenticate() {
       try {
-        const payload = getTelegramAuthPayload();
+        const payload = {
+          ...getTelegramAuthPayload(),
+          referralCode: getLaunchReferralCode(),
+        };
         const res = await fetch('/api/auth/telegram', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -710,6 +726,14 @@ export function usePlatformSession() {
         if (!active) return;
 
         tokenRef.current = data.token;
+        if (
+          typeof data.pendingGameInviteToken === 'string' &&
+          data.pendingGameInviteToken &&
+          !pendingTableInviteTokenRef.current
+        ) {
+          pendingTableInviteTokenRef.current = data.pendingGameInviteToken;
+          launchedInviteProcessedRef.current = false;
+        }
         setState((prev) => ({
           ...prev,
           ready: true,
@@ -810,6 +834,20 @@ export function usePlatformSession() {
           ...prev,
           roomError:
             'Подключение к серверу... Вход в комнату выполнится автоматически.',
+        }));
+      }
+    },
+    [queueOrSendAction],
+  );
+
+  const joinTableByInvite = useCallback(
+    (inviteToken: string) => {
+      setState((prev) => ({ ...prev, roomError: null }));
+      if (!queueOrSendAction({ type: 'JOIN_TABLE_INVITE', inviteToken })) {
+        setState((prev) => ({
+          ...prev,
+          roomError:
+            'Подключение к игровому столу... Пожалуйста, подождите.',
         }));
       }
     },
@@ -1127,14 +1165,79 @@ export function usePlatformSession() {
     }
   }, []);
 
+  const markWelcomeSeen = useCallback(async (): Promise<void> => {
+    const token = tokenRef.current;
+    setState((prev) => ({
+      ...prev,
+      profile: prev.profile ? { ...prev.profile, welcomeShown: true } : prev.profile,
+    }));
+    if (!token) return;
+    try {
+      const res = await fetch('/api/profile/welcome-seen', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({}),
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data.profile) {
+        setState((prev) => ({
+          ...prev,
+          profile: data.profile,
+        }));
+      }
+    } catch {
+      // Non-blocking; local state already dismissed modal for current session
+    }
+  }, []);
+
+  const subscriptionBlocked = Boolean(
+    state.subscriptionStatus &&
+      state.subscriptionStatus.enabled &&
+      !state.subscriptionStatus.isSubscribed,
+  );
+
+  useEffect(() => {
+    if (
+      !state.ready ||
+      !state.wsConnected ||
+      subscriptionBlocked ||
+      launchedInviteProcessedRef.current
+    ) {
+      return;
+    }
+
+    const tokenToJoin = pendingTableInviteTokenRef.current;
+    if (tokenToJoin) {
+      pendingTableInviteTokenRef.current = null;
+      launchedInviteProcessedRef.current = true;
+      sendWs({ type: 'JOIN_TABLE_INVITE', inviteToken: tokenToJoin });
+      return;
+    }
+
+    const inviteCode = getLaunchStartRoomCode();
+    if (inviteCode) {
+      launchedInviteProcessedRef.current = true;
+      sendWs({ type: 'JOIN_PRIVATE_ROOM', roomCode: inviteCode });
+      return;
+    }
+
+    launchedInviteProcessedRef.current = true;
+  }, [state.ready, state.wsConnected, subscriptionBlocked, sendWs]);
+
   return {
     ...state,
     clearRoomError,
     verifySubscription,
+    markWelcomeSeen,
     joinRandomMatchmaking,
     leaveMatchmaking,
     createPrivateRoom,
     joinPrivateRoom,
+    joinTableByInvite,
     challengeFriend,
     leaveRoom,
     clearRoomLocally,
