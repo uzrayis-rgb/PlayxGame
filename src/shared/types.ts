@@ -5,7 +5,7 @@ import type {
   Position,
 } from './checkersEngine.ts';
 
-export type GameModuleId = 'checkers' | 'uno' | 'chess';
+export type GameModuleId = 'checkers' | 'mafia' | 'uno' | 'chess';
 export type GameModuleStatus = 'playable' | 'coming_soon';
 
 export type CheckersPlayMode =
@@ -320,4 +320,37 @@ export interface AdminChannelCheckResult {
   botStatus: string | null;
   error: string | null;
 }
+
+export type MafiaRole = 'don' | 'mafia' | 'commissioner' | 'doctor' | 'civilian';
+export type MafiaLanguage = 'ru' | 'uz';
+export type MafiaGameStatus =
+  | 'registration'
+  | 'night'
+  | 'day_discussion'
+  | 'day_voting'
+  | 'day_revote'
+  | 'finished'
+  | 'cancelled';
+
+export interface MafiaOverviewPlayerStat {
+  telegramId: number;
+  username: string;
+  displayName: string;
+  gamesPlayed: number;
+  wins: number;
+  losses: number;
+  civilianWins: number;
+  mafiaWins: number;
+  survivedGames: number;
+}
+
+export interface MafiaOverviewData {
+  botUsername: string | null;
+  addToGroupUrl: string | null;
+  activeGroupGamesCount: number;
+  totalFinishedGamesCount: number;
+  myStats: MafiaOverviewPlayerStat | null;
+  topPlayers: MafiaOverviewPlayerStat[];
+}
+
 

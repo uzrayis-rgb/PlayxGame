@@ -29,10 +29,12 @@ import {
 } from '../platform/gameRegistry';
 import { PlayerAvatar } from './PlayerAvatar';
 import { TopLeaderboard } from './TopLeaderboard';
+import { MafiaGuideModal } from './MafiaGuideModal';
 import { triggerHaptic } from '../services/telegram';
 import type { MainTabId } from './BottomNav';
 
 interface HomeScreenProps {
+  sessionToken: string | null;
   profile: UserProfile | null;
   leaderboard: LeaderboardEntry[];
   friends: FriendInfo[];
@@ -79,6 +81,7 @@ export function GameCover({ game }: { game: PlatformGameDefinition }) {
 }
 
 export function HomeScreen({
+  sessionToken,
   profile,
   leaderboard,
   friends,
@@ -101,6 +104,7 @@ export function HomeScreen({
   const [rulesExpanded, setRulesExpanded] = useState(false);
   const [comingSoonGame, setComingSoonGame] =
     useState<PlatformGameDefinition | null>(null);
+  const [mafiaModalOpen, setMafiaModalOpen] = useState(false);
 
   const checkersGame = PLATFORM_GAMES.find((g) => g.id === 'checkers')!;
   const otherGames = PLATFORM_GAMES.filter((g) => g.id !== 'checkers');
@@ -584,7 +588,7 @@ export function HomeScreen({
           </button>
         </div>
 
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           {/* Active Checkers Card */}
           <button
             type="button"
@@ -621,45 +625,67 @@ export function HomeScreen({
             </div>
           </button>
 
-          {/* Expansion Modules (UNO, Chess) */}
-          {otherGames.map((game) => (
-            <button
-              key={game.id}
-              type="button"
-              onClick={() => {
-                triggerHaptic('tap');
-                setComingSoonGame(game);
-              }}
-              className="group flex flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#12131a] text-left transition-transform hover:border-white/20 active:scale-[0.99]"
-            >
-              <div className="relative aspect-[16/9] w-full overflow-hidden">
-                <GameCover game={game} />
-                <div className="absolute inset-0 bg-gradient-to-t from-[#12131a] via-black/30 to-transparent" />
-                <div className="absolute bottom-3 left-4 right-4 flex items-center justify-between text-white">
-                  <span className="font-display text-lg font-bold">
-                    {game.title}
-                  </span>
-                  <span className="flex items-center gap-1 text-xs font-medium text-slate-300">
-                    <Clock className="h-3.5 w-3.5" />
-                    <span>Скоро</span>
-                  </span>
+          {/* Mafia & Expansion Modules */}
+          {otherGames.map((game) => {
+            const isPlayable = game.status === 'playable';
+            return (
+              <button
+                key={game.id}
+                type="button"
+                onClick={() => {
+                  triggerHaptic('tap');
+                  if (game.id === 'mafia') {
+                    setMafiaModalOpen(true);
+                  } else {
+                    setComingSoonGame(game);
+                  }
+                }}
+                className={`group flex flex-col overflow-hidden rounded-2xl border bg-[#12131a] text-left transition-transform active:scale-[0.99] ${
+                  isPlayable
+                    ? 'border-violet-500/35 hover:border-violet-400/60'
+                    : 'border-white/10 hover:border-white/20'
+                }`}
+              >
+                <div className="relative aspect-[16/9] w-full overflow-hidden">
+                  <GameCover game={game} />
+                  <div className="absolute inset-0 bg-gradient-to-t from-[#12131a] via-black/30 to-transparent" />
+                  <div className="absolute bottom-3 left-4 right-4 flex items-center justify-between text-white">
+                    <span className="font-display text-lg font-bold">
+                      {game.title}
+                    </span>
+                    {isPlayable ? (
+                      <span className="text-xs font-semibold text-violet-300">
+                        В ГРУППЕ
+                      </span>
+                    ) : (
+                      <span className="flex items-center gap-1 text-xs font-medium text-slate-300">
+                        <Clock className="h-3.5 w-3.5" />
+                        <span>Скоро</span>
+                      </span>
+                    )}
+                  </div>
                 </div>
-              </div>
-              <div className="flex flex-1 flex-col justify-between p-4">
-                <p className="text-xs leading-relaxed text-slate-400">
-                  {game.description}
-                </p>
-                <div className="mt-3 flex items-center justify-between border-t border-white/8 pt-3 text-xs">
-                  <span className="text-slate-400">
-                    {game.playersLabel} · {game.durationLabel}
-                  </span>
-                  <span className="inline-flex items-center gap-0.5 font-semibold text-slate-300">
-                    Подробнее <ChevronRight className="h-3.5 w-3.5" />
-                  </span>
+                <div className="flex flex-1 flex-col justify-between p-4">
+                  <p className="text-xs leading-relaxed text-slate-400">
+                    {game.description}
+                  </p>
+                  <div className="mt-3 flex items-center justify-between border-t border-white/8 pt-3 text-xs">
+                    <span className="text-slate-400">
+                      {game.playersLabel} · {game.durationLabel}
+                    </span>
+                    <span
+                      className={`inline-flex items-center gap-0.5 font-semibold ${
+                        isPlayable ? 'text-violet-400' : 'text-slate-300'
+                      }`}
+                    >
+                      {isPlayable ? 'Запустить' : 'Подробнее'}{' '}
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    </span>
+                  </div>
                 </div>
-              </div>
-            </button>
-          ))}
+              </button>
+            );
+          })}
         </div>
       </section>
 
@@ -795,6 +821,11 @@ export function HomeScreen({
           </div>
         </div>
       )}
+      <MafiaGuideModal
+        open={mafiaModalOpen}
+        sessionToken={sessionToken}
+        onClose={() => setMafiaModalOpen(false)}
+      />
     </main>
   );
 }

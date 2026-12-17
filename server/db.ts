@@ -12,6 +12,11 @@ import type {
   LeaderboardCategory,
   LeaderboardEntry,
   LeaderboardResponse,
+  MafiaGameStatus,
+  MafiaLanguage,
+  MafiaOverviewData,
+  MafiaOverviewPlayerStat,
+  MafiaRole,
   MatchRecord,
   PlayerSearchResult,
   ReferralCompetitionData,
@@ -315,6 +320,77 @@ export async function initDatabase(): Promise<void> {
         updated_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS playx_mafia_games (
+        game_id TEXT PRIMARY KEY,
+        chat_id BIGINT NOT NULL,
+        chat_title TEXT NOT NULL DEFAULT '',
+        lang TEXT NOT NULL DEFAULT 'ru',
+        host_telegram_id BIGINT NOT NULL,
+        host_name TEXT NOT NULL,
+        status TEXT NOT NULL,
+        phase_number INTEGER NOT NULL DEFAULT 0,
+        voting_rounds INTEGER NOT NULL DEFAULT 0,
+        lobby_message_id BIGINT,
+        vote_message_id BIGINT,
+        phase_ends_at TEXT,
+        revote_candidates_json TEXT NOT NULL DEFAULT '[]',
+        winning_team TEXT,
+        started_at TEXT,
+        finished_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS playx_mafia_players (
+        game_id TEXT NOT NULL,
+        telegram_id BIGINT NOT NULL,
+        username TEXT NOT NULL DEFAULT '',
+        display_name TEXT NOT NULL,
+        seat_number INTEGER NOT NULL,
+        role TEXT,
+        alive INTEGER NOT NULL DEFAULT 1,
+        eliminated_reason TEXT,
+        eliminated_round INTEGER,
+        pm_delivered INTEGER NOT NULL DEFAULT 0,
+        joined_at TEXT NOT NULL,
+        PRIMARY KEY (game_id, telegram_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS playx_mafia_night_actions (
+        game_id TEXT NOT NULL,
+        phase_number INTEGER NOT NULL,
+        actor_telegram_id BIGINT NOT NULL,
+        action_type TEXT NOT NULL,
+        target_telegram_id BIGINT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (game_id, phase_number, actor_telegram_id, action_type)
+      );
+
+      CREATE TABLE IF NOT EXISTS playx_mafia_day_votes (
+        game_id TEXT NOT NULL,
+        vote_round INTEGER NOT NULL,
+        voter_telegram_id BIGINT NOT NULL,
+        target_telegram_id BIGINT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (game_id, vote_round, voter_telegram_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS playx_mafia_chat_stats (
+        telegram_id BIGINT PRIMARY KEY,
+        username TEXT NOT NULL DEFAULT '',
+        display_name TEXT NOT NULL,
+        games_played INTEGER NOT NULL DEFAULT 0,
+        wins INTEGER NOT NULL DEFAULT 0,
+        losses INTEGER NOT NULL DEFAULT 0,
+        civilian_wins INTEGER NOT NULL DEFAULT 0,
+        mafia_wins INTEGER NOT NULL DEFAULT 0,
+        don_games INTEGER NOT NULL DEFAULT 0,
+        commissioner_checks INTEGER NOT NULL DEFAULT 0,
+        doctor_saves INTEGER NOT NULL DEFAULT 0,
+        survived_games INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      );
+
       CREATE INDEX IF NOT EXISTS idx_playx_users_rating ON playx_users (rating DESC, wins DESC);
       CREATE INDEX IF NOT EXISTS idx_playx_users_username_lower ON playx_users (LOWER(username));
       CREATE INDEX IF NOT EXISTS idx_playx_matches_players ON playx_matches (white_player_id, black_player_id, created_at DESC);
@@ -327,6 +403,8 @@ export async function initDatabase(): Promise<void> {
       CREATE INDEX IF NOT EXISTS idx_playx_referrals_referrer ON playx_referrals (referrer_player_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_playx_game_tables_token ON playx_game_tables (invite_token);
       CREATE INDEX IF NOT EXISTS idx_playx_game_tables_status ON playx_game_tables (status, expires_at);
+      CREATE INDEX IF NOT EXISTS idx_playx_mafia_games_chat ON playx_mafia_games (chat_id, created_at DESC);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_playx_mafia_active_chat ON playx_mafia_games (chat_id) WHERE status NOT IN ('finished', 'cancelled');
     `);
 
     // Safe additive column migrations for pre-existing tables
@@ -2861,3 +2939,895 @@ export async function consumePendingTelegramTableInvite(
   }
   return { tableId: row.table_id, inviteToken: row.invite_token };
 }
+
+// =====================================================================
+// CLASSIC TRUE MAFIA (TELEGRAM GROUP CHAT ENGINE) PERSISTENCE
+// =====================================================================
+
+export interface MafiaGameRecord {
+  gameId: string;
+  chatId: number;
+  chatTitle: string;
+  lang: MafiaLanguage;
+  hostTelegramId: number;
+  hostName: string;
+  status: MafiaGameStatus;
+  phaseNumber: number;
+  votingRounds: number;
+  lobbyMessageId: number | null;
+  voteMessageId: number | null;
+  phaseEndsAt: string | null;
+  revoteCandidates: number[];
+  winningTeam: 'civilians' | 'mafia' | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MafiaPlayerRecord {
+  gameId: string;
+  telegramId: number;
+  username: string;
+  displayName: string;
+  seatNumber: number;
+  role: MafiaRole | null;
+  alive: boolean;
+  eliminatedReason: string | null;
+  eliminatedRound: number | null;
+  pmDelivered: boolean;
+  joinedAt: string;
+}
+
+export interface MafiaNightActionRecord {
+  gameId: string;
+  phaseNumber: number;
+  actorTelegramId: number;
+  actionType: 'mafia_kill' | 'comm_check' | 'doc_heal';
+  targetTelegramId: number;
+  createdAt: string;
+}
+
+export interface MafiaDayVoteRecord {
+  gameId: string;
+  voteRound: number;
+  voterTelegramId: number;
+  targetTelegramId: number;
+  createdAt: string;
+}
+
+function parseSignedChatId(raw: string | number): number {
+  const n = typeof raw === 'number' ? raw : Number(raw);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function parseNullableInt(raw: string | number | null | undefined): number | null {
+  if (raw === null || raw === undefined) return null;
+  const n = typeof raw === 'number' ? raw : Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+function rowToMafiaGameRecord(row: {
+  game_id: string;
+  chat_id: string | number;
+  chat_title: string;
+  lang: string;
+  host_telegram_id: string | number;
+  host_name: string;
+  status: string;
+  phase_number: number;
+  voting_rounds: number;
+  lobby_message_id: string | number | null;
+  vote_message_id: string | number | null;
+  phase_ends_at: string | null;
+  revote_candidates_json: string;
+  winning_team: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  created_at: string;
+  updated_at: string;
+}): MafiaGameRecord {
+  let revoteCandidates: number[] = [];
+  try {
+    const parsed = JSON.parse(row.revote_candidates_json || '[]');
+    if (Array.isArray(parsed)) {
+      revoteCandidates = parsed.filter(
+        (v): v is number => typeof v === 'number' && Number.isFinite(v),
+      );
+    }
+  } catch {
+    revoteCandidates = [];
+  }
+
+  return {
+    gameId: row.game_id,
+    chatId: parseSignedChatId(row.chat_id),
+    chatTitle: row.chat_title ?? '',
+    lang: row.lang === 'uz' ? 'uz' : 'ru',
+    hostTelegramId: parseSignedChatId(row.host_telegram_id),
+    hostName: row.host_name,
+    status: row.status as MafiaGameStatus,
+    phaseNumber: Number(row.phase_number ?? 0),
+    votingRounds: Number(row.voting_rounds ?? 0),
+    lobbyMessageId: parseNullableInt(row.lobby_message_id),
+    voteMessageId: parseNullableInt(row.vote_message_id),
+    phaseEndsAt: row.phase_ends_at ?? null,
+    revoteCandidates,
+    winningTeam:
+      row.winning_team === 'civilians' || row.winning_team === 'mafia'
+        ? row.winning_team
+        : null,
+    startedAt: row.started_at ?? null,
+    finishedAt: row.finished_at ?? null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function rowToMafiaPlayerRecord(row: {
+  game_id: string;
+  telegram_id: string | number;
+  username: string;
+  display_name: string;
+  seat_number: number;
+  role: string | null;
+  alive: number;
+  eliminated_reason: string | null;
+  eliminated_round: number | null;
+  pm_delivered: number;
+  joined_at: string;
+}): MafiaPlayerRecord {
+  return {
+    gameId: row.game_id,
+    telegramId: parseSignedChatId(row.telegram_id),
+    username: row.username ?? '',
+    displayName: row.display_name,
+    seatNumber: Number(row.seat_number),
+    role: (row.role as MafiaRole | null) ?? null,
+    alive: Number(row.alive) === 1,
+    eliminatedReason: row.eliminated_reason ?? null,
+    eliminatedRound: row.eliminated_round ?? null,
+    pmDelivered: Number(row.pm_delivered) === 1,
+    joinedAt: row.joined_at,
+  };
+}
+
+export async function getActiveMafiaGameByChatId(
+  chatId: number,
+): Promise<MafiaGameRecord | null> {
+  const { rows } = await getPool().query<any>(
+    `SELECT * FROM playx_mafia_games
+     WHERE chat_id = $1 AND status NOT IN ('finished', 'cancelled')
+     ORDER BY created_at DESC
+     LIMIT 1`,
+    [chatId],
+  );
+  return rows[0] ? rowToMafiaGameRecord(rows[0]) : null;
+}
+
+export async function getMafiaGameById(
+  gameId: string,
+): Promise<MafiaGameRecord | null> {
+  const { rows } = await getPool().query<any>(
+    `SELECT * FROM playx_mafia_games WHERE game_id = $1 LIMIT 1`,
+    [gameId],
+  );
+  return rows[0] ? rowToMafiaGameRecord(rows[0]) : null;
+}
+
+export async function getMafiaPlayers(
+  gameId: string,
+): Promise<MafiaPlayerRecord[]> {
+  const { rows } = await getPool().query<any>(
+    `SELECT * FROM playx_mafia_players
+     WHERE game_id = $1
+     ORDER BY seat_number ASC, joined_at ASC`,
+    [gameId],
+  );
+  return rows.map(rowToMafiaPlayerRecord);
+}
+
+export async function getActiveMafiaGamesWithTimers(): Promise<MafiaGameRecord[]> {
+  const { rows } = await getPool().query<any>(
+    `SELECT * FROM playx_mafia_games
+     WHERE status IN ('night', 'day_discussion', 'day_voting', 'day_revote')
+       AND phase_ends_at IS NOT NULL`,
+  );
+  return rows.map(rowToMafiaGameRecord);
+}
+
+export async function createMafiaRegistrationLobby(params: {
+  chatId: number;
+  chatTitle: string;
+  hostTelegramId: number;
+  hostUsername: string;
+  hostDisplayName: string;
+  lang?: MafiaLanguage;
+}): Promise<{ created: boolean; game: MafiaGameRecord; players: MafiaPlayerRecord[] }> {
+  return withTransaction(async (client) => {
+    const existingRes = await client.query<any>(
+      `SELECT * FROM playx_mafia_games
+       WHERE chat_id = $1 AND status NOT IN ('finished', 'cancelled')
+       LIMIT 1
+       FOR UPDATE`,
+      [params.chatId],
+    );
+
+    if (existingRes.rows[0]) {
+      const existingGame = rowToMafiaGameRecord(existingRes.rows[0]);
+      const pRes = await client.query<any>(
+        `SELECT * FROM playx_mafia_players WHERE game_id = $1 ORDER BY seat_number ASC`,
+        [existingGame.gameId],
+      );
+      return {
+        created: false,
+        game: existingGame,
+        players: pRes.rows.map(rowToMafiaPlayerRecord),
+      };
+    }
+
+    // Inherit last language choice in this group if none supplied
+    let chosenLang: MafiaLanguage = params.lang ?? 'ru';
+    if (!params.lang) {
+      const lastLangRes = await client.query<{ lang: string }>(
+        `SELECT lang FROM playx_mafia_games WHERE chat_id = $1 ORDER BY created_at DESC LIMIT 1`,
+        [params.chatId],
+      );
+      if (lastLangRes.rows[0]?.lang === 'uz') {
+        chosenLang = 'uz';
+      }
+    }
+
+    const gameId = `maf_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const now = new Date().toISOString();
+
+    const gameRes = await client.query<any>(
+      `INSERT INTO playx_mafia_games (
+        game_id, chat_id, chat_title, lang, host_telegram_id, host_name,
+        status, phase_number, voting_rounds, revote_candidates_json,
+        created_at, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, 'registration', 0, 0, '[]', $7, $8)
+      RETURNING *`,
+      [
+        gameId,
+        params.chatId,
+        params.chatTitle.slice(0, 120),
+        chosenLang,
+        params.hostTelegramId,
+        params.hostDisplayName.slice(0, 80),
+        now,
+        now,
+      ],
+    );
+
+    // Host automatically joins as seat #1
+    await client.query(
+      `INSERT INTO playx_mafia_players (
+        game_id, telegram_id, username, display_name, seat_number, alive, pm_delivered, joined_at
+      ) VALUES ($1, $2, $3, $4, 1, 1, 0, $5)`,
+      [
+        gameId,
+        params.hostTelegramId,
+        params.hostUsername.slice(0, 64),
+        params.hostDisplayName.slice(0, 80),
+        now,
+      ],
+    );
+
+    const playersRes = await client.query<any>(
+      `SELECT * FROM playx_mafia_players WHERE game_id = $1 ORDER BY seat_number ASC`,
+      [gameId],
+    );
+
+    return {
+      created: true,
+      game: rowToMafiaGameRecord(gameRes.rows[0]),
+      players: playersRes.rows.map(rowToMafiaPlayerRecord),
+    };
+  });
+}
+
+export async function setMafiaLobbyMessageId(
+  gameId: string,
+  messageId: number,
+): Promise<void> {
+  await getPool().query(
+    `UPDATE playx_mafia_games SET lobby_message_id = $1, updated_at = $2 WHERE game_id = $3`,
+    [messageId, new Date().toISOString(), gameId],
+  );
+}
+
+export async function setMafiaVoteMessageId(
+  gameId: string,
+  messageId: number | null,
+): Promise<void> {
+  await getPool().query(
+    `UPDATE playx_mafia_games SET vote_message_id = $1, updated_at = $2 WHERE game_id = $3`,
+    [messageId, new Date().toISOString(), gameId],
+  );
+}
+
+export async function joinMafiaLobby(params: {
+  gameId: string;
+  telegramId: number;
+  username: string;
+  displayName: string;
+  maxPlayers?: number;
+}): Promise<{
+  outcome: 'joined' | 'already_joined' | 'full' | 'closed';
+  game: MafiaGameRecord | null;
+  players: MafiaPlayerRecord[];
+}> {
+  const maxPlayers = params.maxPlayers ?? 20;
+  return withTransaction(async (client) => {
+    const gameRes = await client.query<any>(
+      `SELECT * FROM playx_mafia_games WHERE game_id = $1 FOR UPDATE`,
+      [params.gameId],
+    );
+    if (!gameRes.rows[0]) {
+      return { outcome: 'closed', game: null, players: [] };
+    }
+    const game = rowToMafiaGameRecord(gameRes.rows[0]);
+    if (game.status !== 'registration') {
+      const pRes = await client.query<any>(
+        `SELECT * FROM playx_mafia_players WHERE game_id = $1 ORDER BY seat_number ASC`,
+        [params.gameId],
+      );
+      return {
+        outcome: 'closed',
+        game,
+        players: pRes.rows.map(rowToMafiaPlayerRecord),
+      };
+    }
+
+    const playersRes = await client.query<any>(
+      `SELECT * FROM playx_mafia_players WHERE game_id = $1 ORDER BY seat_number ASC`,
+      [params.gameId],
+    );
+    const currentPlayers = playersRes.rows.map(rowToMafiaPlayerRecord);
+
+    if (currentPlayers.some((p) => p.telegramId === params.telegramId)) {
+      return { outcome: 'already_joined', game, players: currentPlayers };
+    }
+
+    if (currentPlayers.length >= maxPlayers) {
+      return { outcome: 'full', game, players: currentPlayers };
+    }
+
+    const maxSeat = currentPlayers.reduce(
+      (acc, p) => Math.max(acc, p.seatNumber),
+      0,
+    );
+    const now = new Date().toISOString();
+    await client.query(
+      `INSERT INTO playx_mafia_players (
+        game_id, telegram_id, username, display_name, seat_number, alive, pm_delivered, joined_at
+      ) VALUES ($1, $2, $3, $4, $5, 1, 0, $6)
+      ON CONFLICT (game_id, telegram_id) DO NOTHING`,
+      [
+        params.gameId,
+        params.telegramId,
+        params.username.slice(0, 64),
+        params.displayName.slice(0, 80),
+        maxSeat + 1,
+        now,
+      ],
+    );
+
+    await client.query(
+      `UPDATE playx_mafia_games SET updated_at = $1 WHERE game_id = $2`,
+      [now, params.gameId],
+    );
+
+    const refreshed = await client.query<any>(
+      `SELECT * FROM playx_mafia_players WHERE game_id = $1 ORDER BY seat_number ASC`,
+      [params.gameId],
+    );
+    return {
+      outcome: 'joined',
+      game,
+      players: refreshed.rows.map(rowToMafiaPlayerRecord),
+    };
+  });
+}
+
+export async function leaveMafiaLobby(params: {
+  gameId: string;
+  telegramId: number;
+}): Promise<{
+  outcome: 'left' | 'not_in_lobby' | 'closed';
+  game: MafiaGameRecord | null;
+  players: MafiaPlayerRecord[];
+}> {
+  return withTransaction(async (client) => {
+    const gameRes = await client.query<any>(
+      `SELECT * FROM playx_mafia_games WHERE game_id = $1 FOR UPDATE`,
+      [params.gameId],
+    );
+    if (!gameRes.rows[0]) {
+      return { outcome: 'closed', game: null, players: [] };
+    }
+    const game = rowToMafiaGameRecord(gameRes.rows[0]);
+    if (game.status !== 'registration') {
+      const pRes = await client.query<any>(
+        `SELECT * FROM playx_mafia_players WHERE game_id = $1 ORDER BY seat_number ASC`,
+        [params.gameId],
+      );
+      return {
+        outcome: 'closed',
+        game,
+        players: pRes.rows.map(rowToMafiaPlayerRecord),
+      };
+    }
+
+    const delRes = await client.query(
+      `DELETE FROM playx_mafia_players WHERE game_id = $1 AND telegram_id = $2`,
+      [params.gameId, params.telegramId],
+    );
+
+    const playersRes = await client.query<any>(
+      `SELECT * FROM playx_mafia_players WHERE game_id = $1 ORDER BY seat_number ASC`,
+      [params.gameId],
+    );
+    const remaining = playersRes.rows.map(rowToMafiaPlayerRecord);
+
+    return {
+      outcome: (delRes.rowCount ?? 0) > 0 ? 'left' : 'not_in_lobby',
+      game,
+      players: remaining,
+    };
+  });
+}
+
+export async function toggleMafiaLobbyLanguage(
+  gameId: string,
+): Promise<MafiaGameRecord | null> {
+  return withTransaction(async (client) => {
+    const res = await client.query<any>(
+      `SELECT * FROM playx_mafia_games WHERE game_id = $1 FOR UPDATE`,
+      [gameId],
+    );
+    if (!res.rows[0]) return null;
+    const game = rowToMafiaGameRecord(res.rows[0]);
+    if (game.status !== 'registration') return game;
+    const nextLang: MafiaLanguage = game.lang === 'ru' ? 'uz' : 'ru';
+    const updatedRes = await client.query<any>(
+      `UPDATE playx_mafia_games SET lang = $1, updated_at = $2 WHERE game_id = $3 RETURNING *`,
+      [nextLang, new Date().toISOString(), gameId],
+    );
+    return rowToMafiaGameRecord(updatedRes.rows[0]);
+  });
+}
+
+export async function cancelMafiaGame(
+  gameId: string,
+): Promise<MafiaGameRecord | null> {
+  const now = new Date().toISOString();
+  const { rows } = await getPool().query<any>(
+    `UPDATE playx_mafia_games
+     SET status = 'cancelled', phase_ends_at = NULL, finished_at = $1, updated_at = $1
+     WHERE game_id = $2 AND status NOT IN ('finished', 'cancelled')
+     RETURNING *`,
+    [now, gameId],
+  );
+  return rows[0] ? rowToMafiaGameRecord(rows[0]) : null;
+}
+
+export async function startMafiaGameWithRoles(params: {
+  gameId: string;
+  assignments: Map<number, MafiaRole>;
+  phaseEndsAt: string;
+}): Promise<{ game: MafiaGameRecord; players: MafiaPlayerRecord[] } | null> {
+  return withTransaction(async (client) => {
+    const gameRes = await client.query<any>(
+      `SELECT * FROM playx_mafia_games WHERE game_id = $1 FOR UPDATE`,
+      [params.gameId],
+    );
+    if (!gameRes.rows[0] || gameRes.rows[0].status !== 'registration') {
+      return null;
+    }
+
+    const now = new Date().toISOString();
+    for (const [telegramId, role] of params.assignments.entries()) {
+      await client.query(
+        `UPDATE playx_mafia_players
+         SET role = $1, alive = 1
+         WHERE game_id = $2 AND telegram_id = $3`,
+        [role, params.gameId, telegramId],
+      );
+    }
+
+    const updatedGameRes = await client.query<any>(
+      `UPDATE playx_mafia_games
+       SET status = 'night',
+           phase_number = 1,
+           voting_rounds = 0,
+           phase_ends_at = $1,
+           started_at = $2,
+           updated_at = $2
+       WHERE game_id = $3
+       RETURNING *`,
+      [params.phaseEndsAt, now, params.gameId],
+    );
+
+    const playersRes = await client.query<any>(
+      `SELECT * FROM playx_mafia_players WHERE game_id = $1 ORDER BY seat_number ASC`,
+      [params.gameId],
+    );
+
+    return {
+      game: rowToMafiaGameRecord(updatedGameRes.rows[0]),
+      players: playersRes.rows.map(rowToMafiaPlayerRecord),
+    };
+  });
+}
+
+export async function markMafiaPlayerPmDelivered(
+  gameId: string,
+  telegramId: number,
+  delivered: boolean,
+): Promise<void> {
+  await getPool().query(
+    `UPDATE playx_mafia_players SET pm_delivered = $1 WHERE game_id = $2 AND telegram_id = $3`,
+    [delivered ? 1 : 0, gameId, telegramId],
+  );
+}
+
+export async function getActiveMafiaRoleLookupForUser(
+  telegramId: number,
+  preferredGameId?: string | null,
+): Promise<{ game: MafiaGameRecord; player: MafiaPlayerRecord; allPlayers: MafiaPlayerRecord[] } | null> {
+  const db = getPool();
+  const res = preferredGameId
+    ? await db.query<any>(
+        `SELECT g.*
+         FROM playx_mafia_games g
+         JOIN playx_mafia_players p ON p.game_id = g.game_id
+         WHERE g.game_id = $1
+           AND p.telegram_id = $2
+           AND g.status NOT IN ('finished', 'cancelled', 'registration')
+         LIMIT 1`,
+        [preferredGameId, telegramId],
+      )
+    : await db.query<any>(
+        `SELECT g.*
+         FROM playx_mafia_games g
+         JOIN playx_mafia_players p ON p.game_id = g.game_id
+         WHERE p.telegram_id = $1
+           AND g.status NOT IN ('finished', 'cancelled', 'registration')
+         ORDER BY g.created_at DESC
+         LIMIT 1`,
+        [telegramId],
+      );
+
+  if (!res.rows[0]) return null;
+  const game = rowToMafiaGameRecord(res.rows[0]);
+  const allPlayers = await getMafiaPlayers(game.gameId);
+  const player = allPlayers.find((p) => p.telegramId === telegramId);
+  if (!player || !player.role) return null;
+  return { game, player, allPlayers };
+}
+
+export async function submitMafiaNightAction(params: {
+  gameId: string;
+  phaseNumber: number;
+  actorTelegramId: number;
+  actionType: 'mafia_kill' | 'comm_check' | 'doc_heal';
+  targetTelegramId: number;
+}): Promise<{ inserted: boolean }> {
+  const now = new Date().toISOString();
+  const { rows } = await getPool().query<{ actor_telegram_id: string | number }>(
+    `INSERT INTO playx_mafia_night_actions (
+      game_id, phase_number, actor_telegram_id, action_type, target_telegram_id, created_at
+    ) VALUES ($1, $2, $3, $4, $5, $6)
+    ON CONFLICT (game_id, phase_number, actor_telegram_id, action_type) DO NOTHING
+    RETURNING actor_telegram_id`,
+    [
+      params.gameId,
+      params.phaseNumber,
+      params.actorTelegramId,
+      params.actionType,
+      params.targetTelegramId,
+      now,
+    ],
+  );
+  return { inserted: rows.length > 0 };
+}
+
+export async function getMafiaNightActions(
+  gameId: string,
+  phaseNumber: number,
+): Promise<MafiaNightActionRecord[]> {
+  const { rows } = await getPool().query<any>(
+    `SELECT * FROM playx_mafia_night_actions
+     WHERE game_id = $1 AND phase_number = $2
+     ORDER BY created_at ASC`,
+    [gameId, phaseNumber],
+  );
+  return rows.map((r) => ({
+    gameId: r.game_id,
+    phaseNumber: Number(r.phase_number),
+    actorTelegramId: parseSignedChatId(r.actor_telegram_id),
+    actionType: r.action_type,
+    targetTelegramId: parseSignedChatId(r.target_telegram_id),
+    createdAt: r.created_at,
+  }));
+}
+
+export async function eliminateMafiaPlayer(params: {
+  gameId: string;
+  telegramId: number;
+  reason: 'night_mafia' | 'day_vote';
+  round: number;
+}): Promise<void> {
+  await getPool().query(
+    `UPDATE playx_mafia_players
+     SET alive = 0, eliminated_reason = $1, eliminated_round = $2
+     WHERE game_id = $3 AND telegram_id = $4 AND alive = 1`,
+    [params.reason, params.round, params.gameId, params.telegramId],
+  );
+}
+
+export async function transitionMafiaGamePhase(params: {
+  gameId: string;
+  status: MafiaGameStatus;
+  phaseNumber?: number;
+  votingRounds?: number;
+  phaseEndsAt: string | null;
+  revoteCandidates?: number[];
+  voteMessageId?: number | null;
+}): Promise<MafiaGameRecord | null> {
+  const now = new Date().toISOString();
+  const sets: string[] = ['status = $1', 'phase_ends_at = $2', 'updated_at = $3'];
+  const values: unknown[] = [params.status, params.phaseEndsAt, now];
+  let idx = 4;
+
+  if (typeof params.phaseNumber === 'number') {
+    sets.push(`phase_number = $${idx++}`);
+    values.push(params.phaseNumber);
+  }
+  if (typeof params.votingRounds === 'number') {
+    sets.push(`voting_rounds = $${idx++}`);
+    values.push(params.votingRounds);
+  }
+  if (params.revoteCandidates !== undefined) {
+    sets.push(`revote_candidates_json = $${idx++}`);
+    values.push(JSON.stringify(params.revoteCandidates));
+  }
+  if (params.voteMessageId !== undefined) {
+    sets.push(`vote_message_id = $${idx++}`);
+    values.push(params.voteMessageId);
+  }
+
+  values.push(params.gameId);
+  const { rows } = await getPool().query<any>(
+    `UPDATE playx_mafia_games
+     SET ${sets.join(', ')}
+     WHERE game_id = $${idx}
+     RETURNING *`,
+    values,
+  );
+  return rows[0] ? rowToMafiaGameRecord(rows[0]) : null;
+}
+
+export async function submitMafiaDayVote(params: {
+  gameId: string;
+  voteRound: number;
+  voterTelegramId: number;
+  targetTelegramId: number;
+}): Promise<{ inserted: boolean }> {
+  const now = new Date().toISOString();
+  const { rows } = await getPool().query<{ voter_telegram_id: string | number }>(
+    `INSERT INTO playx_mafia_day_votes (
+      game_id, vote_round, voter_telegram_id, target_telegram_id, created_at
+    ) VALUES ($1, $2, $3, $4, $5)
+    ON CONFLICT (game_id, vote_round, voter_telegram_id) DO NOTHING
+    RETURNING voter_telegram_id`,
+    [
+      params.gameId,
+      params.voteRound,
+      params.voterTelegramId,
+      params.targetTelegramId,
+      now,
+    ],
+  );
+  return { inserted: rows.length > 0 };
+}
+
+export async function getMafiaDayVotes(
+  gameId: string,
+  voteRound: number,
+): Promise<MafiaDayVoteRecord[]> {
+  const { rows } = await getPool().query<any>(
+    `SELECT * FROM playx_mafia_day_votes
+     WHERE game_id = $1 AND vote_round = $2
+     ORDER BY created_at ASC`,
+    [gameId, voteRound],
+  );
+  return rows.map((r) => ({
+    gameId: r.game_id,
+    voteRound: Number(r.vote_round),
+    voterTelegramId: parseSignedChatId(r.voter_telegram_id),
+    targetTelegramId: parseSignedChatId(r.target_telegram_id),
+    createdAt: r.created_at,
+  }));
+}
+
+export async function finishMafiaGameAndRecordStats(params: {
+  gameId: string;
+  winningTeam: 'civilians' | 'mafia';
+  doctorSavesByPlayer?: Map<number, number>;
+}): Promise<{
+  game: MafiaGameRecord;
+  players: MafiaPlayerRecord[];
+  statsByPlayer: Map<number, MafiaOverviewPlayerStat>;
+} | null> {
+  return withTransaction(async (client) => {
+    const gameRes = await client.query<any>(
+      `SELECT * FROM playx_mafia_games WHERE game_id = $1 FOR UPDATE`,
+      [params.gameId],
+    );
+    if (!gameRes.rows[0]) return null;
+    if (gameRes.rows[0].status === 'finished') {
+      const playersRes = await client.query<any>(
+        `SELECT * FROM playx_mafia_players WHERE game_id = $1 ORDER BY seat_number ASC`,
+        [params.gameId],
+      );
+      return {
+        game: rowToMafiaGameRecord(gameRes.rows[0]),
+        players: playersRes.rows.map(rowToMafiaPlayerRecord),
+        statsByPlayer: new Map(),
+      };
+    }
+
+    const now = new Date().toISOString();
+    const updatedGameRes = await client.query<any>(
+      `UPDATE playx_mafia_games
+       SET status = 'finished',
+           winning_team = $1,
+           phase_ends_at = NULL,
+           finished_at = $2,
+           updated_at = $2
+       WHERE game_id = $3
+       RETURNING *`,
+      [params.winningTeam, now, params.gameId],
+    );
+
+    const playersRes = await client.query<any>(
+      `SELECT * FROM playx_mafia_players WHERE game_id = $1 ORDER BY seat_number ASC`,
+      [params.gameId],
+    );
+    const players = playersRes.rows.map(rowToMafiaPlayerRecord);
+
+    const nightActionsRes = await client.query<{
+      actor_telegram_id: string | number;
+      action_type: string;
+      cnt: string | number;
+    }>(
+      `SELECT actor_telegram_id, action_type, COUNT(*) AS cnt
+       FROM playx_mafia_night_actions
+       WHERE game_id = $1
+       GROUP BY actor_telegram_id, action_type`,
+      [params.gameId],
+    );
+
+    const commChecksMap = new Map<number, number>();
+    for (const row of nightActionsRes.rows) {
+      if (row.action_type === 'comm_check') {
+        commChecksMap.set(
+          parseSignedChatId(row.actor_telegram_id),
+          Number(row.cnt ?? 0),
+        );
+      }
+    }
+
+    const statsByPlayer = new Map<number, MafiaOverviewPlayerStat>();
+
+    for (const p of players) {
+      const isMafiaSide = p.role === 'don' || p.role === 'mafia';
+      const didWin =
+        (params.winningTeam === 'mafia' && isMafiaSide) ||
+        (params.winningTeam === 'civilians' && !isMafiaSide);
+
+      const upsertRes = await client.query<any>(
+        `INSERT INTO playx_mafia_chat_stats (
+          telegram_id, username, display_name, games_played, wins, losses,
+          civilian_wins, mafia_wins, don_games, commissioner_checks, doctor_saves,
+          survived_games, updated_at
+        ) VALUES ($1, $2, $3, 1, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        ON CONFLICT (telegram_id) DO UPDATE SET
+          username = CASE WHEN EXCLUDED.username <> '' THEN EXCLUDED.username ELSE playx_mafia_chat_stats.username END,
+          display_name = EXCLUDED.display_name,
+          games_played = playx_mafia_chat_stats.games_played + 1,
+          wins = playx_mafia_chat_stats.wins + EXCLUDED.wins,
+          losses = playx_mafia_chat_stats.losses + EXCLUDED.losses,
+          civilian_wins = playx_mafia_chat_stats.civilian_wins + EXCLUDED.civilian_wins,
+          mafia_wins = playx_mafia_chat_stats.mafia_wins + EXCLUDED.mafia_wins,
+          don_games = playx_mafia_chat_stats.don_games + EXCLUDED.don_games,
+          commissioner_checks = playx_mafia_chat_stats.commissioner_checks + EXCLUDED.commissioner_checks,
+          doctor_saves = playx_mafia_chat_stats.doctor_saves + EXCLUDED.doctor_saves,
+          survived_games = playx_mafia_chat_stats.survived_games + EXCLUDED.survived_games,
+          updated_at = EXCLUDED.updated_at
+        RETURNING *`,
+        [
+          p.telegramId,
+          p.username,
+          p.displayName,
+          didWin ? 1 : 0,
+          didWin ? 0 : 1,
+          didWin && !isMafiaSide ? 1 : 0,
+          didWin && isMafiaSide ? 1 : 0,
+          p.role === 'don' ? 1 : 0,
+          commChecksMap.get(p.telegramId) ?? 0,
+          params.doctorSavesByPlayer?.get(p.telegramId) ?? 0,
+          p.alive ? 1 : 0,
+          now,
+        ],
+      );
+
+      const s = upsertRes.rows[0];
+      statsByPlayer.set(p.telegramId, {
+        telegramId: parseSignedChatId(s.telegram_id),
+        username: s.username ?? '',
+        displayName: s.display_name,
+        gamesPlayed: Number(s.games_played ?? 0),
+        wins: Number(s.wins ?? 0),
+        losses: Number(s.losses ?? 0),
+        civilianWins: Number(s.civilian_wins ?? 0),
+        mafiaWins: Number(s.mafia_wins ?? 0),
+        survivedGames: Number(s.survived_games ?? 0),
+      });
+    }
+
+    return {
+      game: rowToMafiaGameRecord(updatedGameRes.rows[0]),
+      players,
+      statsByPlayer,
+    };
+  });
+}
+
+export async function getMafiaOverviewData(
+  myTelegramId: number | null,
+): Promise<Omit<MafiaOverviewData, 'botUsername' | 'addToGroupUrl'>> {
+  const db = getPool();
+  const [countsRes, myRes, topRes] = await Promise.all([
+    db.query<{ active_cnt: string | number; finished_cnt: string | number }>(
+      `SELECT
+         COUNT(*) FILTER (WHERE status NOT IN ('finished', 'cancelled')) AS active_cnt,
+         COUNT(*) FILTER (WHERE status = 'finished') AS finished_cnt
+       FROM playx_mafia_games`,
+    ),
+    myTelegramId
+      ? db.query<any>(
+          `SELECT * FROM playx_mafia_chat_stats WHERE telegram_id = $1 LIMIT 1`,
+          [myTelegramId],
+        )
+      : Promise.resolve({ rows: [] as any[] }),
+    db.query<any>(
+      `SELECT * FROM playx_mafia_chat_stats
+       ORDER BY wins DESC, games_played DESC
+       LIMIT 10`,
+    ),
+  ]);
+
+  const mapStat = (r: any): MafiaOverviewPlayerStat => ({
+    telegramId: parseSignedChatId(r.telegram_id),
+    username: r.username ?? '',
+    displayName: r.display_name,
+    gamesPlayed: Number(r.games_played ?? 0),
+    wins: Number(r.wins ?? 0),
+    losses: Number(r.losses ?? 0),
+    civilianWins: Number(r.civilian_wins ?? 0),
+    mafiaWins: Number(r.mafia_wins ?? 0),
+    survivedGames: Number(r.survived_games ?? 0),
+  });
+
+  return {
+    activeGroupGamesCount: Number(countsRes.rows[0]?.active_cnt ?? 0),
+    totalFinishedGamesCount: Number(countsRes.rows[0]?.finished_cnt ?? 0),
+    myStats: myRes.rows[0] ? mapStat(myRes.rows[0]) : null,
+    topPlayers: topRes.rows.map(mapStat),
+  };
+}
+

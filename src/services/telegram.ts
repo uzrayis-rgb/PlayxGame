@@ -501,6 +501,36 @@ export function openTelegramChannelLink(channelUrl: string): boolean {
   return false;
 }
 
+export function openTelegramUrl(url: string): void {
+  const cleanUrl = url.trim();
+  if (!cleanUrl) return;
+  if (openTelegramChannelLink(cleanUrl)) return;
+
+  try {
+    const tgWin = window as unknown as {
+      Telegram?: { WebApp?: { openTelegramLink?: (target: string) => void } };
+    };
+    if (runningInsideTelegram && tgWin.Telegram?.WebApp?.openTelegramLink) {
+      tgWin.Telegram.WebApp.openTelegramLink(cleanUrl);
+      return;
+    }
+  } catch {
+    // Fallback to anchor element below
+  }
+
+  try {
+    const anchor = document.createElement('a');
+    anchor.href = cleanUrl;
+    anchor.target = '_blank';
+    anchor.rel = 'noopener noreferrer';
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+  } catch {
+    window.location.href = cleanUrl;
+  }
+}
+
 export function getLaunchReferralCode(): string | null {
   const extractValid = (raw: string | null | undefined): string | null => {
     if (!raw || typeof raw !== 'string') return null;

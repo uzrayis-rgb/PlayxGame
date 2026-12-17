@@ -1,4 +1,5 @@
 import type { GameModuleId, GameModuleStatus } from '../shared/types';
+import mafiaCoverImg from '../assets/images/mafia_telegram_cover_1797499961454.jpg';
 
 export interface PlatformGameDefinition {
   id: GameModuleId;
@@ -17,7 +18,7 @@ export interface PlatformGameDefinition {
 
 /**
  * Modular PLAYX GAME Registry.
- * New multiplayer modules (such as UNO or Chess) plug into this registry
+ * New multiplayer modules (such as Mafia, UNO, or Chess) plug into this registry
  * without modifying the core lobby, auth, or leaderboard systems.
  */
 export const PLATFORM_GAMES: PlatformGameDefinition[] = [
@@ -35,6 +36,21 @@ export const PLATFORM_GAMES: PlatformGameDefinition[] = [
     supportsRanked: true,
     supportsPrivateRoom: true,
     supportsAiBot: true,
+  },
+  {
+    id: 'mafia',
+    title: 'Мафия',
+    tagline: 'Классика в группах Telegram',
+    description:
+      'Полноценная классическая Мафия с ботом-ведущим в групповых чатах: Дон, Мафия, Комиссар, Врач и Мирные жители на 6–20 игроков.',
+    playersLabel: '6–20 игроков',
+    durationLabel: '10–25 мин.',
+    status: 'playable',
+    coverImage: mafiaCoverImg,
+    accentHex: '#7c3aed',
+    supportsRanked: false,
+    supportsPrivateRoom: true,
+    supportsAiBot: false,
   },
   {
     id: 'uno',

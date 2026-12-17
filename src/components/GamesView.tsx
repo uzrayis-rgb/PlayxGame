@@ -15,9 +15,11 @@ import {
 } from '../platform/gameRegistry';
 import type { CheckersDifficulty } from '../shared/types';
 import { GameCover } from './HomeScreen';
+import { MafiaGuideModal } from './MafiaGuideModal';
 import { triggerHaptic } from '../services/telegram';
 
 interface GamesViewProps {
+  sessionToken: string | null;
   onlinePlayers: number;
   wsConnected: boolean;
   onJoinMatchmaking: () => void;
@@ -26,6 +28,7 @@ interface GamesViewProps {
 }
 
 export function GamesView({
+  sessionToken,
   onlinePlayers,
   wsConnected,
   onJoinMatchmaking,
@@ -34,8 +37,10 @@ export function GamesView({
 }: GamesViewProps) {
   const [comingSoonGame, setComingSoonGame] =
     useState<PlatformGameDefinition | null>(null);
+  const [mafiaModalOpen, setMafiaModalOpen] = useState(false);
   const checkersGame = PLATFORM_GAMES.find((g) => g.id === 'checkers')!;
-  const upcomingGames = PLATFORM_GAMES.filter((g) => g.id !== 'checkers');
+  const mafiaGame = PLATFORM_GAMES.find((g) => g.id === 'mafia')!;
+  const upcomingGames = PLATFORM_GAMES.filter((g) => g.status === 'coming_soon');
 
   return (
     <main
@@ -130,6 +135,47 @@ export function GamesView({
               >
                 <Users className="h-4 w-4 text-amber-300" />
                 <span>На 1 экране</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Featured Active Game: Classic Mafia (Telegram Groups) */}
+      <section className="overflow-hidden rounded-3xl border border-violet-500/35 bg-[#110f1b] shadow-xl">
+        <div className="grid grid-cols-1 lg:grid-cols-12">
+          <div className="relative aspect-[16/9] overflow-hidden lg:col-span-5 lg:aspect-auto lg:min-h-[240px]">
+            <GameCover game={mafiaGame} />
+            <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#110f1b] via-black/30 to-transparent lg:bg-gradient-to-r lg:from-transparent lg:to-[#110f1b]" />
+            <div className="absolute top-3.5 left-3.5 rounded-lg bg-violet-600/30 px-2.5 py-1 text-xs font-bold text-violet-200 ring-1 ring-violet-400/45 backdrop-blur-md">
+              Доступна в группах Telegram
+            </div>
+          </div>
+
+          <div className="flex flex-col justify-between p-5 sm:p-6 lg:col-span-7">
+            <div>
+              <h2 className="font-display text-2xl font-extrabold text-white">
+                {mafiaGame.title} · {mafiaGame.tagline}
+              </h2>
+              <p className="mt-1 text-sm leading-relaxed text-slate-300">
+                {mafiaGame.description}
+              </p>
+              <p className="mt-2 text-xs text-slate-400">
+                {mafiaGame.playersLabel} · {mafiaGame.durationLabel} · Русский и O‘zbekcha · /mafia в группе
+              </p>
+            </div>
+
+            <div className="mt-5 flex flex-wrap gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  triggerHaptic('move');
+                  setMafiaModalOpen(true);
+                }}
+                className="flex min-h-[48px] flex-1 items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 px-5 text-xs font-extrabold whitespace-nowrap text-white shadow-lg shadow-violet-950/60 transition-colors hover:from-violet-500 hover:to-indigo-500"
+              >
+                <Play className="h-4 w-4" />
+                <span>Открыть и играть в Мафию</span>
               </button>
             </div>
           </div>
@@ -237,6 +283,11 @@ export function GamesView({
           </div>
         </div>
       )}
+      <MafiaGuideModal
+        open={mafiaModalOpen}
+        sessionToken={sessionToken}
+        onClose={() => setMafiaModalOpen(false)}
+      />
     </main>
   );
 }

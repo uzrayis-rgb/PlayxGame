@@ -33,6 +33,7 @@ import {
   getFriendRequests,
   getFriendsList,
   getLeaderboardByCategory,
+  getMafiaOverviewData,
   getNotifications,
   getPendingIncomingCount,
   getPlayerMatchHistory,
@@ -82,6 +83,7 @@ import {
   resolveTelegramChannelMetadata,
   verifyTelegramWebhookSecret,
 } from './server/telegramBot.ts';
+import { rehydrateMafiaTimers } from './server/mafiaBot.ts';
 import type {
   CheckersDifficulty,
   LeaderboardCategory,
@@ -160,6 +162,7 @@ function detectSafeImageFormat(buf: Buffer): {
 async function bootstrapServer() {
   if (isDatabaseConfigured()) {
     await initDatabase();
+    await rehydrateMafiaTimers();
   } else if (IS_PROD) {
     throw new Error('DATABASE_URL environment variable is required in production');
   } else {
@@ -773,6 +776,35 @@ async function bootstrapServer() {
         console.error('Referral competition get error:', err);
         res.status(500).json({
           error: 'Не удалось загрузить данные реферального конкурса',
+        });
+      }
+    },
+  );
+
+  app.get(
+    '/api/mafia/overview',
+    requireAuthMiddleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const session = req.authSession!;
+        const [bot, overview] = await Promise.all([
+          getBotPublicIdentity(),
+          getMafiaOverviewData(session.telegramId),
+        ]);
+        const botUsername = bot.username;
+        res.json({
+          mafiaOverview: {
+            ...overview,
+            botUsername,
+            addToGroupUrl: botUsername
+              ? `https://t.me/${encodeURIComponent(botUsername)}?startgroup=mafia`
+              : null,
+          },
+        });
+      } catch (err) {
+        console.error('Mafia overview error:', err);
+        res.status(500).json({
+          error: 'Не удалось загрузить данные игры Мафия',
         });
       }
     },

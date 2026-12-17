@@ -289,6 +289,7 @@ export default function App() {
 
       {activeTab === 'home' && (
         <HomeScreen
+          sessionToken={session.token}
           profile={session.profile}
           leaderboard={session.leaderboard}
           friends={session.friends}
@@ -308,6 +309,7 @@ export default function App() {
 
       {activeTab === 'games' && (
         <GamesView
+          sessionToken={session.token}
           onlinePlayers={session.onlinePlayers}
           wsConnected={session.wsConnected}
           onJoinMatchmaking={session.joinRandomMatchmaking}

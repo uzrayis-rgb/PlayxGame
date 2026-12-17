@@ -15,6 +15,12 @@ import {
   setResolvedBotUsername,
 } from './db.ts';
 import { getLiveTableStatusForInvite } from './multiplayer.ts';
+import {
+  handleMafiaCallbackQuery,
+  handleMafiaPrivateStartCommand,
+  handleMafiaTextCommand,
+  type TelegramCallbackQuery,
+} from './mafiaBot.ts';
 
 interface TelegramApiResponse<T> {
   ok: boolean;
@@ -146,10 +152,25 @@ export async function ensureTelegramBotWebhook(appUrlRaw?: string | null): Promi
       {
         url: webhookUrl,
         secret_token: secretToken,
-        allowed_updates: ['message'],
+        allowed_updates: ['message', 'callback_query'],
       },
       true,
     );
+
+    await callTelegramBotApi(
+      botToken,
+      'setMyCommands',
+      {
+        commands: [
+          { command: 'start', description: 'Открыть PLAYX GAME' },
+          { command: 'mafia', description: 'Начать игру в Мафию (в группе)' },
+          { command: 'mafiastatus', description: 'Статус текущей игры в Мафию' },
+          { command: 'mafiahelp', description: 'Правила и команды Мафии' },
+          { command: 'stopmafia', description: 'Остановить игру в Мафию' },
+        ],
+      },
+      true,
+    ).catch(() => {});
   } catch (err) {
     console.warn('Telegram bot initialization warning:', err instanceof Error ? err.message : err);
   }
@@ -162,28 +183,76 @@ interface TelegramWebhookMessage {
     id?: number;
     is_bot?: boolean;
     first_name?: string;
+    last_name?: string;
     username?: string;
   };
   chat?: {
     id?: number;
     type?: string;
+    title?: string;
   };
 }
 
 export async function handleTelegramWebhookUpdate(
-  update: { message?: TelegramWebhookMessage },
+  update: {
+    message?: TelegramWebhookMessage;
+    callback_query?: TelegramCallbackQuery;
+  },
   appUrlFallback?: string | null,
 ): Promise<void> {
+  if (update?.callback_query) {
+    const handledCallback = await handleMafiaCallbackQuery(
+      update.callback_query,
+    );
+    if (handledCallback) return;
+  }
+
   const msg = update?.message;
   if (!msg || !msg.text || !msg.from || !msg.chat) return;
   if (msg.from.is_bot) return;
   if (typeof msg.from.id !== 'number' || typeof msg.chat.id !== 'number') return;
 
   const text = msg.text.trim();
+
+  // Handle group & help Mafia commands (/mafia, /mafiastatus, /mafiahelp, /stopmafia)
+  const handledMafiaCommand = await handleMafiaTextCommand({
+    text,
+    from: {
+      id: msg.from.id,
+      is_bot: msg.from.is_bot,
+      first_name: msg.from.first_name,
+      last_name: msg.from.last_name,
+      username: msg.from.username,
+    },
+    chat: {
+      id: msg.chat.id,
+      type: msg.chat.type,
+      title: msg.chat.title,
+    },
+  });
+  if (handledMafiaCommand) return;
+
   const startMatch = /^\/start(?:@[a-zA-Z0-9_]+)?(?:\s+([^\s]+))?/i.exec(text);
   if (!startMatch) return;
 
   const rawStartParam = startMatch[1]?.trim() || '';
+
+  // Handle Mafia private role delivery / deep links (/start mafia_role_<gameId> or /start mafia_dm_<gameId>)
+  if (rawStartParam && msg.chat.type === 'private') {
+    const handledMafiaPm = await handleMafiaPrivateStartCommand({
+      user: {
+        id: msg.from.id,
+        is_bot: msg.from.is_bot,
+        first_name: msg.from.first_name,
+        last_name: msg.from.last_name,
+        username: msg.from.username,
+      },
+      chatId: msg.chat.id,
+      startParam: rawStartParam,
+    });
+    if (handledMafiaPm) return;
+  }
+
   const gameInviteToken = normalizeGameInviteToken(rawStartParam);
   const parsedRef = gameInviteToken ? null : normalizeReferralCodeInput(rawStartParam);
 
