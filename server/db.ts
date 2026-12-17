@@ -9,6 +9,9 @@ import type {
   FriendInfo,
   FriendRequestInfo,
   GameModuleId,
+  HiddenWordGameStatus,
+  HiddenWordOverviewData,
+  HiddenWordOverviewPlayerStat,
   LeaderboardCategory,
   LeaderboardEntry,
   LeaderboardResponse,
@@ -405,6 +408,69 @@ export async function initDatabase(): Promise<void> {
       CREATE INDEX IF NOT EXISTS idx_playx_game_tables_status ON playx_game_tables (status, expires_at);
       CREATE INDEX IF NOT EXISTS idx_playx_mafia_games_chat ON playx_mafia_games (chat_id, created_at DESC);
       CREATE UNIQUE INDEX IF NOT EXISTS idx_playx_mafia_active_chat ON playx_mafia_games (chat_id) WHERE status NOT IN ('finished', 'cancelled');
+
+      CREATE TABLE IF NOT EXISTS playx_bot_pm_users (
+        telegram_id BIGINT PRIMARY KEY,
+        username TEXT NOT NULL DEFAULT '',
+        display_name TEXT NOT NULL DEFAULT '',
+        started_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS playx_soz_games (
+        game_id TEXT PRIMARY KEY,
+        chat_id BIGINT NOT NULL,
+        chat_title TEXT NOT NULL DEFAULT '',
+        host_telegram_id BIGINT NOT NULL,
+        host_name TEXT NOT NULL,
+        status TEXT NOT NULL,
+        round_number INTEGER NOT NULL DEFAULT 0,
+        describer_telegram_id BIGINT,
+        secret_word TEXT,
+        secret_category TEXT,
+        describer_spoke INTEGER NOT NULL DEFAULT 0,
+        used_words_json TEXT NOT NULL DEFAULT '[]',
+        lobby_message_id BIGINT,
+        round_message_id BIGINT,
+        round_ends_at TEXT,
+        describe_deadline_at TEXT,
+        paused_remaining_ms INTEGER,
+        paused_describe_remaining_ms INTEGER,
+        winner_telegram_id BIGINT,
+        started_at TEXT,
+        finished_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS playx_soz_players (
+        game_id TEXT NOT NULL,
+        telegram_id BIGINT NOT NULL,
+        username TEXT NOT NULL DEFAULT '',
+        display_name TEXT NOT NULL,
+        seat_number INTEGER NOT NULL,
+        score INTEGER NOT NULL DEFAULT 0,
+        rounds_won INTEGER NOT NULL DEFAULT 0,
+        rounds_described INTEGER NOT NULL DEFAULT 0,
+        active INTEGER NOT NULL DEFAULT 1,
+        joined_at TEXT NOT NULL,
+        PRIMARY KEY (game_id, telegram_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS playx_soz_stats (
+        telegram_id BIGINT PRIMARY KEY,
+        username TEXT NOT NULL DEFAULT '',
+        display_name TEXT NOT NULL,
+        games_played INTEGER NOT NULL DEFAULT 0,
+        games_won INTEGER NOT NULL DEFAULT 0,
+        rounds_won INTEGER NOT NULL DEFAULT 0,
+        rounds_described INTEGER NOT NULL DEFAULT 0,
+        total_points INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_playx_soz_games_chat ON playx_soz_games (chat_id, created_at DESC);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_playx_soz_active_chat ON playx_soz_games (chat_id) WHERE status NOT IN ('finished', 'cancelled');
     `);
 
     // Safe additive column migrations for pre-existing tables
@@ -3830,4 +3896,846 @@ export async function getMafiaOverviewData(
     topPlayers: topRes.rows.map(mapStat),
   };
 }
+
+// ============================================================================
+// HIDDEN WORD ("YASHIRIN SO‘Z") POSTGRESQL PERSISTENCE
+// ============================================================================
+
+export interface SozGameRecord {
+  gameId: string;
+  chatId: number;
+  chatTitle: string;
+  hostTelegramId: number;
+  hostName: string;
+  status: HiddenWordGameStatus;
+  roundNumber: number;
+  describerTelegramId: number | null;
+  secretWord: string | null;
+  secretCategory: string | null;
+  describerSpoke: boolean;
+  usedWords: string[];
+  lobbyMessageId: number | null;
+  roundMessageId: number | null;
+  roundEndsAt: string | null;
+  describeDeadlineAt: string | null;
+  pausedRemainingMs: number | null;
+  pausedDescribeRemainingMs: number | null;
+  winnerTelegramId: number | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SozPlayerRecord {
+  gameId: string;
+  telegramId: number;
+  username: string;
+  displayName: string;
+  seatNumber: number;
+  score: number;
+  roundsWon: number;
+  roundsDescribed: number;
+  active: boolean;
+  joinedAt: string;
+}
+
+function rowToSozGameRecord(row: {
+  game_id: string;
+  chat_id: string | number;
+  chat_title: string;
+  host_telegram_id: string | number;
+  host_name: string;
+  status: string;
+  round_number: number;
+  describer_telegram_id: string | number | null;
+  secret_word: string | null;
+  secret_category: string | null;
+  describer_spoke: number;
+  used_words_json: string;
+  lobby_message_id: string | number | null;
+  round_message_id: string | number | null;
+  round_ends_at: string | null;
+  describe_deadline_at: string | null;
+  paused_remaining_ms: number | null;
+  paused_describe_remaining_ms: number | null;
+  winner_telegram_id: string | number | null;
+  started_at: string | null;
+  finished_at: string | null;
+  created_at: string;
+  updated_at: string;
+}): SozGameRecord {
+  let usedWords: string[] = [];
+  try {
+    const parsed = JSON.parse(row.used_words_json || '[]');
+    if (Array.isArray(parsed)) {
+      usedWords = parsed.filter((w): w is string => typeof w === 'string');
+    }
+  } catch {
+    usedWords = [];
+  }
+
+  return {
+    gameId: row.game_id,
+    chatId: parseSignedChatId(row.chat_id),
+    chatTitle: row.chat_title ?? '',
+    hostTelegramId: parseSignedChatId(row.host_telegram_id),
+    hostName: row.host_name ?? '',
+    status: row.status as HiddenWordGameStatus,
+    roundNumber: Number(row.round_number ?? 0),
+    describerTelegramId:
+      row.describer_telegram_id !== null && row.describer_telegram_id !== undefined
+        ? parseSignedChatId(row.describer_telegram_id)
+        : null,
+    secretWord: row.secret_word ?? null,
+    secretCategory: row.secret_category ?? null,
+    describerSpoke: Number(row.describer_spoke ?? 0) === 1,
+    usedWords,
+    lobbyMessageId: parseNullableInt(row.lobby_message_id),
+    roundMessageId: parseNullableInt(row.round_message_id),
+    roundEndsAt: row.round_ends_at ?? null,
+    describeDeadlineAt: row.describe_deadline_at ?? null,
+    pausedRemainingMs:
+      row.paused_remaining_ms !== null && row.paused_remaining_ms !== undefined
+        ? Number(row.paused_remaining_ms)
+        : null,
+    pausedDescribeRemainingMs:
+      row.paused_describe_remaining_ms !== null &&
+      row.paused_describe_remaining_ms !== undefined
+        ? Number(row.paused_describe_remaining_ms)
+        : null,
+    winnerTelegramId:
+      row.winner_telegram_id !== null && row.winner_telegram_id !== undefined
+        ? parseSignedChatId(row.winner_telegram_id)
+        : null,
+    startedAt: row.started_at ?? null,
+    finishedAt: row.finished_at ?? null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function rowToSozPlayerRecord(row: {
+  game_id: string;
+  telegram_id: string | number;
+  username: string;
+  display_name: string;
+  seat_number: number;
+  score: number;
+  rounds_won: number;
+  rounds_described: number;
+  active: number;
+  joined_at: string;
+}): SozPlayerRecord {
+  return {
+    gameId: row.game_id,
+    telegramId: parseSignedChatId(row.telegram_id),
+    username: row.username ?? '',
+    displayName: row.display_name,
+    seatNumber: Number(row.seat_number),
+    score: Number(row.score ?? 0),
+    roundsWon: Number(row.rounds_won ?? 0),
+    roundsDescribed: Number(row.rounds_described ?? 0),
+    active: Number(row.active ?? 1) === 1,
+    joinedAt: row.joined_at,
+  };
+}
+
+export async function markBotPmUserStarted(params: {
+  telegramId: number;
+  username: string;
+  displayName: string;
+}): Promise<void> {
+  const now = new Date().toISOString();
+  await getPool().query(
+    `INSERT INTO playx_bot_pm_users (telegram_id, username, display_name, started_at, updated_at)
+     VALUES ($1, $2, $3, $4, $5)
+     ON CONFLICT (telegram_id) DO UPDATE SET
+       username = EXCLUDED.username,
+       display_name = EXCLUDED.display_name,
+       updated_at = EXCLUDED.updated_at`,
+    [
+      params.telegramId,
+      params.username.slice(0, 64),
+      params.displayName.slice(0, 80),
+      now,
+      now,
+    ],
+  );
+}
+
+export async function hasBotPmUserStarted(telegramId: number): Promise<boolean> {
+  const { rows } = await getPool().query<{ telegram_id: string | number }>(
+    `SELECT telegram_id FROM playx_bot_pm_users WHERE telegram_id = $1 LIMIT 1`,
+    [telegramId],
+  );
+  return Boolean(rows[0]);
+}
+
+export async function getActiveSozGameByChatId(
+  chatId: number,
+): Promise<SozGameRecord | null> {
+  const { rows } = await getPool().query<any>(
+    `SELECT * FROM playx_soz_games
+     WHERE chat_id = $1 AND status NOT IN ('finished', 'cancelled')
+     ORDER BY created_at DESC
+     LIMIT 1`,
+    [chatId],
+  );
+  return rows[0] ? rowToSozGameRecord(rows[0]) : null;
+}
+
+export async function getSozGameById(
+  gameId: string,
+): Promise<SozGameRecord | null> {
+  const { rows } = await getPool().query<any>(
+    `SELECT * FROM playx_soz_games WHERE game_id = $1 LIMIT 1`,
+    [gameId],
+  );
+  return rows[0] ? rowToSozGameRecord(rows[0]) : null;
+}
+
+export async function getSozPlayers(
+  gameId: string,
+): Promise<SozPlayerRecord[]> {
+  const { rows } = await getPool().query<any>(
+    `SELECT * FROM playx_soz_players
+     WHERE game_id = $1
+     ORDER BY seat_number ASC, joined_at ASC`,
+    [gameId],
+  );
+  return rows.map(rowToSozPlayerRecord);
+}
+
+export async function getActiveSozGamesWithTimers(): Promise<SozGameRecord[]> {
+  const { rows } = await getPool().query<any>(
+    `SELECT * FROM playx_soz_games
+     WHERE status = 'active' AND round_ends_at IS NOT NULL`,
+  );
+  return rows.map(rowToSozGameRecord);
+}
+
+export async function createSozRegistrationLobby(params: {
+  chatId: number;
+  chatTitle: string;
+  hostTelegramId: number;
+  hostUsername: string;
+  hostDisplayName: string;
+}): Promise<{ created: boolean; game: SozGameRecord; players: SozPlayerRecord[] }> {
+  return withTransaction(async (client) => {
+    const existingRes = await client.query<any>(
+      `SELECT * FROM playx_soz_games
+       WHERE chat_id = $1 AND status NOT IN ('finished', 'cancelled')
+       LIMIT 1
+       FOR UPDATE`,
+      [params.chatId],
+    );
+
+    if (existingRes.rows[0]) {
+      const existingGame = rowToSozGameRecord(existingRes.rows[0]);
+      const pRes = await client.query<any>(
+        `SELECT * FROM playx_soz_players WHERE game_id = $1 ORDER BY seat_number ASC`,
+        [existingGame.gameId],
+      );
+      return {
+        created: false,
+        game: existingGame,
+        players: pRes.rows.map(rowToSozPlayerRecord),
+      };
+    }
+
+    const gameId = `soz_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const now = new Date().toISOString();
+
+    const gameRes = await client.query<any>(
+      `INSERT INTO playx_soz_games (
+        game_id, chat_id, chat_title, host_telegram_id, host_name,
+        status, round_number, describer_spoke, used_words_json,
+        created_at, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, 'registration', 0, 0, '[]', $6, $7)
+      RETURNING *`,
+      [
+        gameId,
+        params.chatId,
+        params.chatTitle.slice(0, 120),
+        params.hostTelegramId,
+        params.hostDisplayName.slice(0, 80),
+        now,
+        now,
+      ],
+    );
+
+    return {
+      created: true,
+      game: rowToSozGameRecord(gameRes.rows[0]),
+      players: [],
+    };
+  });
+}
+
+export async function setSozLobbyMessageId(
+  gameId: string,
+  messageId: number,
+): Promise<void> {
+  await getPool().query(
+    `UPDATE playx_soz_games SET lobby_message_id = $1, updated_at = $2 WHERE game_id = $3`,
+    [messageId, new Date().toISOString(), gameId],
+  );
+}
+
+export async function setSozRoundMessageId(
+  gameId: string,
+  messageId: number | null,
+): Promise<void> {
+  await getPool().query(
+    `UPDATE playx_soz_games SET round_message_id = $1, updated_at = $2 WHERE game_id = $3`,
+    [messageId, new Date().toISOString(), gameId],
+  );
+}
+
+export async function joinSozLobby(params: {
+  gameId: string;
+  telegramId: number;
+  username: string;
+  displayName: string;
+  maxPlayers?: number;
+}): Promise<{
+  outcome: 'joined' | 'already_joined' | 'full' | 'closed';
+  game: SozGameRecord | null;
+  players: SozPlayerRecord[];
+}> {
+  const maxPlayers = params.maxPlayers ?? 50;
+  return withTransaction(async (client) => {
+    const gameRes = await client.query<any>(
+      `SELECT * FROM playx_soz_games WHERE game_id = $1 FOR UPDATE`,
+      [params.gameId],
+    );
+    if (!gameRes.rows[0]) {
+      return { outcome: 'closed', game: null, players: [] };
+    }
+
+    const game = rowToSozGameRecord(gameRes.rows[0]);
+    const listRes = await client.query<any>(
+      `SELECT * FROM playx_soz_players WHERE game_id = $1 ORDER BY seat_number ASC`,
+      [params.gameId],
+    );
+    const currentPlayers = listRes.rows.map(rowToSozPlayerRecord);
+
+    if (game.status !== 'registration') {
+      return { outcome: 'closed', game, players: currentPlayers };
+    }
+
+    const existing = currentPlayers.find((p) => p.telegramId === params.telegramId);
+    if (existing && existing.active) {
+      return { outcome: 'already_joined', game, players: currentPlayers };
+    }
+
+    const activePlayers = currentPlayers.filter((p) => p.active);
+    if (activePlayers.length >= maxPlayers) {
+      return { outcome: 'full', game, players: currentPlayers };
+    }
+
+    const now = new Date().toISOString();
+    const nextSeat =
+      currentPlayers.reduce((acc, p) => Math.max(acc, p.seatNumber), 0) + 1;
+
+    await client.query(
+      `INSERT INTO playx_soz_players (
+        game_id, telegram_id, username, display_name, seat_number,
+        score, rounds_won, rounds_described, active, joined_at
+      ) VALUES ($1, $2, $3, $4, $5, 0, 0, 0, 1, $6)
+      ON CONFLICT (game_id, telegram_id) DO UPDATE SET
+        username = EXCLUDED.username,
+        display_name = EXCLUDED.display_name,
+        active = 1`,
+      [
+        params.gameId,
+        params.telegramId,
+        params.username.slice(0, 64),
+        params.displayName.slice(0, 80),
+        nextSeat,
+        now,
+      ],
+    );
+
+    const updatedRes = await client.query<any>(
+      `SELECT * FROM playx_soz_players WHERE game_id = $1 ORDER BY seat_number ASC`,
+      [params.gameId],
+    );
+    return {
+      outcome: 'joined',
+      game,
+      players: updatedRes.rows.map(rowToSozPlayerRecord),
+    };
+  });
+}
+
+export async function leaveSozGame(params: {
+  gameId: string;
+  telegramId: number;
+}): Promise<{
+  outcome: 'left' | 'not_in_game' | 'closed';
+  game: SozGameRecord | null;
+  players: SozPlayerRecord[];
+}> {
+  return withTransaction(async (client) => {
+    const gameRes = await client.query<any>(
+      `SELECT * FROM playx_soz_games WHERE game_id = $1 FOR UPDATE`,
+      [params.gameId],
+    );
+    if (!gameRes.rows[0]) {
+      return { outcome: 'closed', game: null, players: [] };
+    }
+    const game = rowToSozGameRecord(gameRes.rows[0]);
+    if (game.status === 'finished' || game.status === 'cancelled') {
+      const pRes = await client.query<any>(
+        `SELECT * FROM playx_soz_players WHERE game_id = $1 ORDER BY seat_number ASC`,
+        [params.gameId],
+      );
+      return { outcome: 'closed', game, players: pRes.rows.map(rowToSozPlayerRecord) };
+    }
+
+    const existingRes = await client.query<any>(
+      `SELECT * FROM playx_soz_players WHERE game_id = $1 AND telegram_id = $2`,
+      [params.gameId, params.telegramId],
+    );
+    if (!existingRes.rows[0] || Number(existingRes.rows[0].active) !== 1) {
+      const pRes = await client.query<any>(
+        `SELECT * FROM playx_soz_players WHERE game_id = $1 ORDER BY seat_number ASC`,
+        [params.gameId],
+      );
+      return { outcome: 'not_in_game', game, players: pRes.rows.map(rowToSozPlayerRecord) };
+    }
+
+    if (game.status === 'registration') {
+      await client.query(
+        `DELETE FROM playx_soz_players WHERE game_id = $1 AND telegram_id = $2`,
+        [params.gameId, params.telegramId],
+      );
+    } else {
+      await client.query(
+        `UPDATE playx_soz_players SET active = 0 WHERE game_id = $1 AND telegram_id = $2`,
+        [params.gameId, params.telegramId],
+      );
+    }
+
+    const updatedRes = await client.query<any>(
+      `SELECT * FROM playx_soz_players WHERE game_id = $1 ORDER BY seat_number ASC`,
+      [params.gameId],
+    );
+    return {
+      outcome: 'left',
+      game,
+      players: updatedRes.rows.map(rowToSozPlayerRecord),
+    };
+  });
+}
+
+export async function startSozGameRound(params: {
+  gameId: string;
+  describerTelegramId: number;
+  secretWord: string;
+  secretCategory: string;
+  roundEndsAt: string;
+  describeDeadlineAt: string;
+}): Promise<{
+  started: boolean;
+  game: SozGameRecord | null;
+  players: SozPlayerRecord[];
+}> {
+  return withTransaction(async (client) => {
+    const gameRes = await client.query<any>(
+      `SELECT * FROM playx_soz_games WHERE game_id = $1 FOR UPDATE`,
+      [params.gameId],
+    );
+    if (!gameRes.rows[0]) {
+      return { started: false, game: null, players: [] };
+    }
+    const existing = rowToSozGameRecord(gameRes.rows[0]);
+    if (existing.status !== 'registration') {
+      const pRes = await client.query<any>(
+        `SELECT * FROM playx_soz_players WHERE game_id = $1 ORDER BY seat_number ASC`,
+        [params.gameId],
+      );
+      return {
+        started: false,
+        game: existing,
+        players: pRes.rows.map(rowToSozPlayerRecord),
+      };
+    }
+
+    const now = new Date().toISOString();
+    const usedWords = [...existing.usedWords, params.secretWord];
+
+    const updatedGameRes = await client.query<any>(
+      `UPDATE playx_soz_games
+       SET status = 'active',
+           round_number = 1,
+           describer_telegram_id = $1,
+           secret_word = $2,
+           secret_category = $3,
+           describer_spoke = 0,
+           used_words_json = $4,
+           round_ends_at = $5,
+           describe_deadline_at = $6,
+           paused_remaining_ms = NULL,
+           paused_describe_remaining_ms = NULL,
+           started_at = $7,
+           updated_at = $8
+       WHERE game_id = $9
+       RETURNING *`,
+      [
+        params.describerTelegramId,
+        params.secretWord,
+        params.secretCategory,
+        JSON.stringify(usedWords),
+        params.roundEndsAt,
+        params.describeDeadlineAt,
+        now,
+        now,
+        params.gameId,
+      ],
+    );
+
+    await client.query(
+      `UPDATE playx_soz_players
+       SET rounds_described = rounds_described + 1
+       WHERE game_id = $1 AND telegram_id = $2`,
+      [params.gameId, params.describerTelegramId],
+    );
+
+    const pRes = await client.query<any>(
+      `SELECT * FROM playx_soz_players WHERE game_id = $1 ORDER BY seat_number ASC`,
+      [params.gameId],
+    );
+
+    return {
+      started: true,
+      game: rowToSozGameRecord(updatedGameRes.rows[0]),
+      players: pRes.rows.map(rowToSozPlayerRecord),
+    };
+  });
+}
+
+export async function advanceSozNextRound(params: {
+  gameId: string;
+  expectedRoundNumber: number;
+  winnerTelegramId?: number | null;
+  nextDescriberTelegramId: number;
+  nextSecretWord: string;
+  nextSecretCategory: string;
+  roundEndsAt: string;
+  describeDeadlineAt: string;
+}): Promise<{
+  advanced: boolean;
+  game: SozGameRecord | null;
+  players: SozPlayerRecord[];
+}> {
+  return withTransaction(async (client) => {
+    const gameRes = await client.query<any>(
+      `SELECT * FROM playx_soz_games WHERE game_id = $1 FOR UPDATE`,
+      [params.gameId],
+    );
+    if (!gameRes.rows[0]) {
+      return { advanced: false, game: null, players: [] };
+    }
+    const existing = rowToSozGameRecord(gameRes.rows[0]);
+    if (
+      existing.status !== 'active' ||
+      existing.roundNumber !== params.expectedRoundNumber
+    ) {
+      const pRes = await client.query<any>(
+        `SELECT * FROM playx_soz_players WHERE game_id = $1 ORDER BY seat_number ASC`,
+        [params.gameId],
+      );
+      return {
+        advanced: false,
+        game: existing,
+        players: pRes.rows.map(rowToSozPlayerRecord),
+      };
+    }
+
+    if (params.winnerTelegramId) {
+      await client.query(
+        `UPDATE playx_soz_players
+         SET score = score + 1,
+             rounds_won = rounds_won + 1
+         WHERE game_id = $1 AND telegram_id = $2`,
+        [params.gameId, params.winnerTelegramId],
+      );
+    }
+
+    const usedWords = [...existing.usedWords, params.nextSecretWord];
+    const nextRound = existing.roundNumber + 1;
+    const now = new Date().toISOString();
+
+    const updatedGameRes = await client.query<any>(
+      `UPDATE playx_soz_games
+       SET round_number = $1,
+           describer_telegram_id = $2,
+           secret_word = $3,
+           secret_category = $4,
+           describer_spoke = 0,
+           used_words_json = $5,
+           round_ends_at = $6,
+           describe_deadline_at = $7,
+           paused_remaining_ms = NULL,
+           paused_describe_remaining_ms = NULL,
+           updated_at = $8
+       WHERE game_id = $9
+       RETURNING *`,
+      [
+        nextRound,
+        params.nextDescriberTelegramId,
+        params.nextSecretWord,
+        params.nextSecretCategory,
+        JSON.stringify(usedWords),
+        params.roundEndsAt,
+        params.describeDeadlineAt,
+        now,
+        params.gameId,
+      ],
+    );
+
+    await client.query(
+      `UPDATE playx_soz_players
+       SET rounds_described = rounds_described + 1
+       WHERE game_id = $1 AND telegram_id = $2`,
+      [params.gameId, params.nextDescriberTelegramId],
+    );
+
+    const pRes = await client.query<any>(
+      `SELECT * FROM playx_soz_players WHERE game_id = $1 ORDER BY seat_number ASC`,
+      [params.gameId],
+    );
+
+    return {
+      advanced: true,
+      game: rowToSozGameRecord(updatedGameRes.rows[0]),
+      players: pRes.rows.map(rowToSozPlayerRecord),
+    };
+  });
+}
+
+export async function markSozDescriberSpoke(
+  gameId: string,
+  roundNumber: number,
+): Promise<boolean> {
+  const { rows } = await getPool().query<{ game_id: string }>(
+    `UPDATE playx_soz_games
+     SET describer_spoke = 1,
+         describe_deadline_at = NULL,
+         updated_at = $1
+     WHERE game_id = $2
+       AND round_number = $3
+       AND status = 'active'
+       AND describer_spoke = 0
+     RETURNING game_id`,
+    [new Date().toISOString(), gameId, roundNumber],
+  );
+  return Boolean(rows[0]);
+}
+
+export async function pauseSozGame(params: {
+  gameId: string;
+  remainingRoundMs: number;
+  remainingDescribeMs: number | null;
+}): Promise<SozGameRecord | null> {
+  const { rows } = await getPool().query<any>(
+    `UPDATE playx_soz_games
+     SET status = 'paused',
+         paused_remaining_ms = $1,
+         paused_describe_remaining_ms = $2,
+         round_ends_at = NULL,
+         describe_deadline_at = NULL,
+         updated_at = $3
+     WHERE game_id = $4 AND status = 'active'
+     RETURNING *`,
+    [
+      Math.max(1000, Math.round(params.remainingRoundMs)),
+      params.remainingDescribeMs !== null
+        ? Math.max(1000, Math.round(params.remainingDescribeMs))
+        : null,
+      new Date().toISOString(),
+      params.gameId,
+    ],
+  );
+  return rows[0] ? rowToSozGameRecord(rows[0]) : null;
+}
+
+export async function resumeSozGame(params: {
+  gameId: string;
+  roundEndsAt: string;
+  describeDeadlineAt: string | null;
+}): Promise<SozGameRecord | null> {
+  const { rows } = await getPool().query<any>(
+    `UPDATE playx_soz_games
+     SET status = 'active',
+         round_ends_at = $1,
+         describe_deadline_at = $2,
+         paused_remaining_ms = NULL,
+         paused_describe_remaining_ms = NULL,
+         updated_at = $3
+     WHERE game_id = $4 AND status = 'paused'
+     RETURNING *`,
+    [
+      params.roundEndsAt,
+      params.describeDeadlineAt,
+      new Date().toISOString(),
+      params.gameId,
+    ],
+  );
+  return rows[0] ? rowToSozGameRecord(rows[0]) : null;
+}
+
+export async function finishSozGameAndRecordStats(params: {
+  gameId: string;
+  status: 'finished' | 'cancelled';
+  lastWinnerTelegramId?: number | null;
+}): Promise<{
+  finalized: boolean;
+  game: SozGameRecord | null;
+  players: SozPlayerRecord[];
+}> {
+  return withTransaction(async (client) => {
+    const gameRes = await client.query<any>(
+      `SELECT * FROM playx_soz_games WHERE game_id = $1 FOR UPDATE`,
+      [params.gameId],
+    );
+    if (!gameRes.rows[0]) {
+      return { finalized: false, game: null, players: [] };
+    }
+    const existing = rowToSozGameRecord(gameRes.rows[0]);
+    if (existing.status === 'finished' || existing.status === 'cancelled') {
+      const pRes = await client.query<any>(
+        `SELECT * FROM playx_soz_players WHERE game_id = $1 ORDER BY score DESC, seat_number ASC`,
+        [params.gameId],
+      );
+      return {
+        finalized: false,
+        game: existing,
+        players: pRes.rows.map(rowToSozPlayerRecord),
+      };
+    }
+
+    if (params.lastWinnerTelegramId) {
+      await client.query(
+        `UPDATE playx_soz_players
+         SET score = score + 1,
+             rounds_won = rounds_won + 1
+         WHERE game_id = $1 AND telegram_id = $2`,
+        [params.gameId, params.lastWinnerTelegramId],
+      );
+    }
+
+    const pRes = await client.query<any>(
+      `SELECT * FROM playx_soz_players WHERE game_id = $1 ORDER BY score DESC, rounds_won DESC, seat_number ASC`,
+      [params.gameId],
+    );
+    const players = pRes.rows.map(rowToSozPlayerRecord);
+
+    const topScore = players.reduce((acc, p) => Math.max(acc, p.score), 0);
+    const winner =
+      params.status === 'finished' && topScore > 0
+        ? players.find((p) => p.score === topScore) ?? null
+        : null;
+
+    const now = new Date().toISOString();
+    const updatedGameRes = await client.query<any>(
+      `UPDATE playx_soz_games
+       SET status = $1,
+           winner_telegram_id = $2,
+           round_ends_at = NULL,
+           describe_deadline_at = NULL,
+           paused_remaining_ms = NULL,
+           paused_describe_remaining_ms = NULL,
+           finished_at = $3,
+           updated_at = $4
+       WHERE game_id = $5
+       RETURNING *`,
+      [params.status, winner?.telegramId ?? null, now, now, params.gameId],
+    );
+
+    if (params.status === 'finished' && existing.roundNumber >= 1) {
+      for (const p of players) {
+        const isTopWinner = topScore > 0 && p.score === topScore;
+        await client.query(
+          `INSERT INTO playx_soz_stats (
+            telegram_id, username, display_name,
+            games_played, games_won, rounds_won, rounds_described, total_points, updated_at
+          ) VALUES ($1, $2, $3, 1, $4, $5, $6, $7, $8)
+          ON CONFLICT (telegram_id) DO UPDATE SET
+            username = EXCLUDED.username,
+            display_name = EXCLUDED.display_name,
+            games_played = playx_soz_stats.games_played + 1,
+            games_won = playx_soz_stats.games_won + EXCLUDED.games_won,
+            rounds_won = playx_soz_stats.rounds_won + EXCLUDED.rounds_won,
+            rounds_described = playx_soz_stats.rounds_described + EXCLUDED.rounds_described,
+            total_points = playx_soz_stats.total_points + EXCLUDED.total_points,
+            updated_at = EXCLUDED.updated_at`,
+          [
+            p.telegramId,
+            p.username,
+            p.displayName,
+            isTopWinner ? 1 : 0,
+            p.roundsWon,
+            p.roundsDescribed,
+            p.score,
+            now,
+          ],
+        );
+      }
+    }
+
+    return {
+      finalized: true,
+      game: rowToSozGameRecord(updatedGameRes.rows[0]),
+      players,
+    };
+  });
+}
+
+export async function getSozOverviewData(
+  myTelegramId: number | null,
+): Promise<Omit<HiddenWordOverviewData, 'botUsername' | 'addToGroupUrl'>> {
+  const db = getPool();
+  const [countsRes, myRes, topRes] = await Promise.all([
+    db.query<{ active_cnt: string | number; finished_cnt: string | number }>(
+      `SELECT
+         COUNT(*) FILTER (WHERE status NOT IN ('finished', 'cancelled')) AS active_cnt,
+         COUNT(*) FILTER (WHERE status = 'finished') AS finished_cnt
+       FROM playx_soz_games`,
+    ),
+    myTelegramId
+      ? db.query<any>(
+          `SELECT * FROM playx_soz_stats WHERE telegram_id = $1 LIMIT 1`,
+          [myTelegramId],
+        )
+      : Promise.resolve({ rows: [] as any[] }),
+    db.query<any>(
+      `SELECT * FROM playx_soz_stats
+       ORDER BY total_points DESC, games_won DESC, rounds_won DESC
+       LIMIT 10`,
+    ),
+  ]);
+
+  const mapStat = (r: any): HiddenWordOverviewPlayerStat => ({
+    telegramId: parseSignedChatId(r.telegram_id),
+    username: r.username ?? '',
+    displayName: r.display_name,
+    gamesPlayed: Number(r.games_played ?? 0),
+    gamesWon: Number(r.games_won ?? 0),
+    roundsWon: Number(r.rounds_won ?? 0),
+    roundsDescribed: Number(r.rounds_described ?? 0),
+    totalPoints: Number(r.total_points ?? 0),
+  });
+
+  return {
+    activeGroupGamesCount: Number(countsRes.rows[0]?.active_cnt ?? 0),
+    totalFinishedGamesCount: Number(countsRes.rows[0]?.finished_cnt ?? 0),
+    myStats: myRes.rows[0] ? mapStat(myRes.rows[0]) : null,
+    topPlayers: topRes.rows.map(mapStat),
+  };
+}
+
 

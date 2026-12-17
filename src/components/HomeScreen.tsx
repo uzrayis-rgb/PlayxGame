@@ -30,6 +30,7 @@ import {
 import { PlayerAvatar } from './PlayerAvatar';
 import { TopLeaderboard } from './TopLeaderboard';
 import { MafiaGuideModal } from './MafiaGuideModal';
+import { HiddenWordGuideModal } from './HiddenWordGuideModal';
 import { triggerHaptic } from '../services/telegram';
 import type { MainTabId } from './BottomNav';
 
@@ -105,6 +106,7 @@ export function HomeScreen({
   const [comingSoonGame, setComingSoonGame] =
     useState<PlatformGameDefinition | null>(null);
   const [mafiaModalOpen, setMafiaModalOpen] = useState(false);
+  const [hiddenWordModalOpen, setHiddenWordModalOpen] = useState(false);
 
   const checkersGame = PLATFORM_GAMES.find((g) => g.id === 'checkers')!;
   const otherGames = PLATFORM_GAMES.filter((g) => g.id !== 'checkers');
@@ -588,7 +590,7 @@ export function HomeScreen({
           </button>
         </div>
 
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
           {/* Active Checkers Card */}
           <button
             type="button"
@@ -636,6 +638,8 @@ export function HomeScreen({
                   triggerHaptic('tap');
                   if (game.id === 'mafia') {
                     setMafiaModalOpen(true);
+                  } else if (game.id === 'hidden_word') {
+                    setHiddenWordModalOpen(true);
                   } else {
                     setComingSoonGame(game);
                   }
@@ -825,6 +829,11 @@ export function HomeScreen({
         open={mafiaModalOpen}
         sessionToken={sessionToken}
         onClose={() => setMafiaModalOpen(false)}
+      />
+      <HiddenWordGuideModal
+        open={hiddenWordModalOpen}
+        sessionToken={sessionToken}
+        onClose={() => setHiddenWordModalOpen(false)}
       />
     </main>
   );

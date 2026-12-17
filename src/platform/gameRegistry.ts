@@ -1,5 +1,6 @@
 import type { GameModuleId, GameModuleStatus } from '../shared/types';
 import mafiaCoverImg from '../assets/images/mafia_telegram_cover_1797499961454.jpg';
+import hiddenWordCoverImg from '../assets/images/hidden_word_cover_1797501992488.jpg';
 
 export interface PlatformGameDefinition {
   id: GameModuleId;
@@ -18,7 +19,7 @@ export interface PlatformGameDefinition {
 
 /**
  * Modular PLAYX GAME Registry.
- * New multiplayer modules (such as Mafia, UNO, or Chess) plug into this registry
+ * New multiplayer modules (such as Mafia, Hidden Word, UNO, or Chess) plug into this registry
  * without modifying the core lobby, auth, or leaderboard systems.
  */
 export const PLATFORM_GAMES: PlatformGameDefinition[] = [
@@ -48,6 +49,21 @@ export const PLATFORM_GAMES: PlatformGameDefinition[] = [
     status: 'playable',
     coverImage: mafiaCoverImg,
     accentHex: '#7c3aed',
+    supportsRanked: false,
+    supportsPrivateRoom: true,
+    supportsAiBot: false,
+  },
+  {
+    id: 'hidden_word',
+    title: 'Yashirin So‘z',
+    tagline: 'Telegram guruhlarida o‘zbekcha so‘z topish o‘yini',
+    description:
+      'Tushuntiruvchi botdan maxfiy o‘zbekcha so‘z oladi va uni aytmasdan izohlaydi. Birinchi topgan +1 ochko va keyingi navbatni qo‘lga kiritadi!',
+    playersLabel: '3–50 o‘yinchi',
+    durationLabel: '5–15 daq.',
+    status: 'playable',
+    coverImage: hiddenWordCoverImg,
+    accentHex: '#a855f7',
     supportsRanked: false,
     supportsPrivateRoom: true,
     supportsAiBot: false,

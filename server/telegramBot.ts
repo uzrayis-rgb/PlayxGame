@@ -7,6 +7,7 @@ import type {
 import {
   getEffectiveBotUsername,
   getSubscriptionConfig,
+  markBotPmUserStarted,
   normalizeGameInviteToken,
   normalizeReferralCodeInput,
   recordPendingTelegramReferral,
@@ -21,6 +22,13 @@ import {
   handleMafiaTextCommand,
   type TelegramCallbackQuery,
 } from './mafiaBot.ts';
+import {
+  handleSozCallbackQuery,
+  handleSozGroupMessage,
+  handleSozMemberLeft,
+  handleSozPrivateStartCommand,
+  handleSozTextCommand,
+} from './sozBot.ts';
 
 interface TelegramApiResponse<T> {
   ok: boolean;
@@ -152,7 +160,7 @@ export async function ensureTelegramBotWebhook(appUrlRaw?: string | null): Promi
       {
         url: webhookUrl,
         secret_token: secretToken,
-        allowed_updates: ['message', 'callback_query'],
+        allowed_updates: ['message', 'callback_query', 'chat_member', 'my_chat_member'],
       },
       true,
     );
@@ -163,6 +171,10 @@ export async function ensureTelegramBotWebhook(appUrlRaw?: string | null): Promi
       {
         commands: [
           { command: 'start', description: 'Открыть PLAYX GAME' },
+          { command: 'soz', description: 'Yashirin So‘z o‘yinini boshlash (guruhda)' },
+          { command: 'sozholat', description: 'Yashirin So‘z joriy holati va hisobi' },
+          { command: 'sozyordam', description: 'Yashirin So‘z qoidalari va buyruqlar' },
+          { command: 'soztoxtat', description: 'Yashirin So‘z o‘yinini to‘xtatish' },
           { command: 'mafia', description: 'Начать игру в Мафию (в группе)' },
           { command: 'mafiastatus', description: 'Статус текущей игры в Мафию' },
           { command: 'mafiahelp', description: 'Правила и команды Мафии' },
@@ -191,16 +203,54 @@ interface TelegramWebhookMessage {
     type?: string;
     title?: string;
   };
+  sender_chat?: {
+    id?: number;
+  };
+  left_chat_member?: {
+    id?: number;
+    is_bot?: boolean;
+  };
+}
+
+interface TelegramChatMemberUpdated {
+  chat?: {
+    id?: number;
+    type?: string;
+  };
+  new_chat_member?: {
+    status?: string;
+    user?: {
+      id?: number;
+      is_bot?: boolean;
+    };
+  };
 }
 
 export async function handleTelegramWebhookUpdate(
   update: {
     message?: TelegramWebhookMessage;
     callback_query?: TelegramCallbackQuery;
+    chat_member?: TelegramChatMemberUpdated;
   },
   appUrlFallback?: string | null,
 ): Promise<void> {
+  if (update?.chat_member?.chat?.id && update.chat_member.new_chat_member?.user?.id) {
+    const newStatus = update.chat_member.new_chat_member.status;
+    if (
+      (newStatus === 'left' || newStatus === 'kicked') &&
+      !update.chat_member.new_chat_member.user.is_bot
+    ) {
+      await handleSozMemberLeft({
+        chatId: update.chat_member.chat.id,
+        telegramId: update.chat_member.new_chat_member.user.id,
+      });
+    }
+  }
+
   if (update?.callback_query) {
+    if (await handleSozCallbackQuery(update.callback_query)) {
+      return;
+    }
     const handledCallback = await handleMafiaCallbackQuery(
       update.callback_query,
     );
@@ -208,11 +258,51 @@ export async function handleTelegramWebhookUpdate(
   }
 
   const msg = update?.message;
-  if (!msg || !msg.text || !msg.from || !msg.chat) return;
+  if (!msg || !msg.chat || typeof msg.chat.id !== 'number') return;
+
+  if (msg.left_chat_member && typeof msg.left_chat_member.id === 'number' && !msg.left_chat_member.is_bot) {
+    await handleSozMemberLeft({
+      chatId: msg.chat.id,
+      telegramId: msg.left_chat_member.id,
+    });
+  }
+
+  if (!msg.text || !msg.from) return;
   if (msg.from.is_bot) return;
-  if (typeof msg.from.id !== 'number' || typeof msg.chat.id !== 'number') return;
+  if (typeof msg.from.id !== 'number') return;
 
   const text = msg.text.trim();
+
+  if (msg.chat.type === 'private') {
+    const fullName = [msg.from.first_name?.trim(), msg.from.last_name?.trim()]
+      .filter(Boolean)
+      .join(' ')
+      .trim() || (msg.from.username ? `@${msg.from.username}` : `User ${msg.from.id}`);
+    await markBotPmUserStarted({
+      telegramId: msg.from.id,
+      username: msg.from.username ?? '',
+      displayName: fullName,
+    }).catch(() => {});
+  }
+
+  // Handle Hidden Word group/help commands (/soz, /sozholat, /sozyordam, /soztoxtat)
+  const handledSozCommand = await handleSozTextCommand({
+    text,
+    from: {
+      id: msg.from.id,
+      is_bot: msg.from.is_bot,
+      first_name: msg.from.first_name,
+      last_name: msg.from.last_name,
+      username: msg.from.username,
+    },
+    chat: {
+      id: msg.chat.id,
+      type: msg.chat.type,
+      title: msg.chat.title,
+    },
+    sender_chat: msg.sender_chat,
+  });
+  if (handledSozCommand) return;
 
   // Handle group & help Mafia commands (/mafia, /mafiastatus, /mafiahelp, /stopmafia)
   const handledMafiaCommand = await handleMafiaTextCommand({
@@ -232,10 +322,50 @@ export async function handleTelegramWebhookUpdate(
   });
   if (handledMafiaCommand) return;
 
+  // Handle normal non-command group messages for active Hidden Word games
+  if (
+    (msg.chat.type === 'group' || msg.chat.type === 'supergroup') &&
+    !text.startsWith('/')
+  ) {
+    const handledGuess = await handleSozGroupMessage({
+      message_id: msg.message_id,
+      text,
+      from: {
+        id: msg.from.id,
+        is_bot: msg.from.is_bot,
+        first_name: msg.from.first_name,
+        last_name: msg.from.last_name,
+        username: msg.from.username,
+      },
+      chat: {
+        id: msg.chat.id,
+        type: msg.chat.type,
+        title: msg.chat.title,
+      },
+    });
+    if (handledGuess) return;
+  }
+
   const startMatch = /^\/start(?:@[a-zA-Z0-9_]+)?(?:\s+([^\s]+))?/i.exec(text);
   if (!startMatch) return;
 
   const rawStartParam = startMatch[1]?.trim() || '';
+
+  // Handle Hidden Word private /start deep links (/start soz_<gameId>)
+  if (rawStartParam && msg.chat.type === 'private') {
+    const handledSozPm = await handleSozPrivateStartCommand({
+      user: {
+        id: msg.from.id,
+        is_bot: msg.from.is_bot,
+        first_name: msg.from.first_name,
+        last_name: msg.from.last_name,
+        username: msg.from.username,
+      },
+      chatId: msg.chat.id,
+      startParam: rawStartParam,
+    });
+    if (handledSozPm) return;
+  }
 
   // Handle Mafia private role delivery / deep links (/start mafia_role_<gameId> or /start mafia_dm_<gameId>)
   if (rawStartParam && msg.chat.type === 'private') {

@@ -5,7 +5,7 @@ import type {
   Position,
 } from './checkersEngine.ts';
 
-export type GameModuleId = 'checkers' | 'mafia' | 'uno' | 'chess';
+export type GameModuleId = 'checkers' | 'mafia' | 'hidden_word' | 'uno' | 'chess';
 export type GameModuleStatus = 'playable' | 'coming_soon';
 
 export type CheckersPlayMode =
@@ -351,6 +351,33 @@ export interface MafiaOverviewData {
   totalFinishedGamesCount: number;
   myStats: MafiaOverviewPlayerStat | null;
   topPlayers: MafiaOverviewPlayerStat[];
+}
+
+export type HiddenWordGameStatus =
+  | 'registration'
+  | 'active'
+  | 'paused'
+  | 'finished'
+  | 'cancelled';
+
+export interface HiddenWordOverviewPlayerStat {
+  telegramId: number;
+  username: string;
+  displayName: string;
+  gamesPlayed: number;
+  gamesWon: number;
+  roundsWon: number;
+  roundsDescribed: number;
+  totalPoints: number;
+}
+
+export interface HiddenWordOverviewData {
+  botUsername: string | null;
+  addToGroupUrl: string | null;
+  activeGroupGamesCount: number;
+  totalFinishedGamesCount: number;
+  myStats: HiddenWordOverviewPlayerStat | null;
+  topPlayers: HiddenWordOverviewPlayerStat[];
 }
 
 

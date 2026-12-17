@@ -39,6 +39,7 @@ import {
   getPlayerMatchHistory,
   getReferralCompetitionData,
   getReferralPrizes,
+  getSozOverviewData,
   getSubscriptionConfig,
   getTopLeaderboard,
   getUnreadNotificationsCount,
@@ -84,6 +85,7 @@ import {
   verifyTelegramWebhookSecret,
 } from './server/telegramBot.ts';
 import { rehydrateMafiaTimers } from './server/mafiaBot.ts';
+import { rehydrateSozTimers } from './server/sozBot.ts';
 import type {
   CheckersDifficulty,
   LeaderboardCategory,
@@ -162,7 +164,7 @@ function detectSafeImageFormat(buf: Buffer): {
 async function bootstrapServer() {
   if (isDatabaseConfigured()) {
     await initDatabase();
-    await rehydrateMafiaTimers();
+    await Promise.all([rehydrateMafiaTimers(), rehydrateSozTimers()]);
   } else if (IS_PROD) {
     throw new Error('DATABASE_URL environment variable is required in production');
   } else {
@@ -805,6 +807,35 @@ async function bootstrapServer() {
         console.error('Mafia overview error:', err);
         res.status(500).json({
           error: 'Не удалось загрузить данные игры Мафия',
+        });
+      }
+    },
+  );
+
+  app.get(
+    '/api/soz/overview',
+    requireAuthMiddleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const session = req.authSession!;
+        const [bot, overview] = await Promise.all([
+          getBotPublicIdentity(),
+          getSozOverviewData(session.telegramId),
+        ]);
+        const botUsername = bot.username;
+        res.json({
+          sozOverview: {
+            ...overview,
+            botUsername,
+            addToGroupUrl: botUsername
+              ? `https://t.me/${encodeURIComponent(botUsername)}?startgroup=soz`
+              : null,
+          },
+        });
+      } catch (err) {
+        console.error('Hidden Word overview error:', err);
+        res.status(500).json({
+          error: 'Yashirin So‘z o‘yini ma’lumotlarini yuklab bo‘lmadi',
         });
       }
     },
