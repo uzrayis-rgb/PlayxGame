@@ -429,6 +429,7 @@ export async function initDatabase(): Promise<void> {
         secret_word TEXT,
         secret_category TEXT,
         describer_spoke INTEGER NOT NULL DEFAULT 0,
+        word_revealed INTEGER NOT NULL DEFAULT 0,
         used_words_json TEXT NOT NULL DEFAULT '[]',
         lobby_message_id BIGINT,
         round_message_id BIGINT,
@@ -483,6 +484,7 @@ export async function initDatabase(): Promise<void> {
       ALTER TABLE playx_users ADD COLUMN IF NOT EXISTS welcome_shown INTEGER NOT NULL DEFAULT 0;
       ALTER TABLE playx_users ADD COLUMN IF NOT EXISTS welcome_shown_at TEXT;
       ALTER TABLE playx_users ADD COLUMN IF NOT EXISTS referred_by_player_id TEXT;
+      ALTER TABLE playx_soz_games ADD COLUMN IF NOT EXISTS word_revealed INTEGER NOT NULL DEFAULT 0;
     `);
 
     // Ensure subscription_settings row exists without ever hardcoding or overwriting channels
@@ -3913,6 +3915,7 @@ export interface SozGameRecord {
   secretWord: string | null;
   secretCategory: string | null;
   describerSpoke: boolean;
+  wordRevealed: boolean;
   usedWords: string[];
   lobbyMessageId: number | null;
   roundMessageId: number | null;
@@ -3952,6 +3955,7 @@ function rowToSozGameRecord(row: {
   secret_word: string | null;
   secret_category: string | null;
   describer_spoke: number;
+  word_revealed?: number;
   used_words_json: string;
   lobby_message_id: string | number | null;
   round_message_id: string | number | null;
@@ -3990,6 +3994,7 @@ function rowToSozGameRecord(row: {
     secretWord: row.secret_word ?? null,
     secretCategory: row.secret_category ?? null,
     describerSpoke: Number(row.describer_spoke ?? 0) === 1,
+    wordRevealed: Number(row.word_revealed ?? 0) === 1,
     usedWords,
     lobbyMessageId: parseNullableInt(row.lobby_message_id),
     roundMessageId: parseNullableInt(row.round_message_id),
@@ -4375,6 +4380,7 @@ export async function startSozGameRound(params: {
            secret_word = $2,
            secret_category = $3,
            describer_spoke = 0,
+           word_revealed = 0,
            used_words_json = $4,
            round_ends_at = $5,
            describe_deadline_at = $6,
@@ -4476,6 +4482,7 @@ export async function advanceSozNextRound(params: {
            secret_word = $3,
            secret_category = $4,
            describer_spoke = 0,
+           word_revealed = 0,
            used_words_json = $5,
            round_ends_at = $6,
            describe_deadline_at = $7,
@@ -4530,6 +4537,24 @@ export async function markSozDescriberSpoke(
        AND round_number = $3
        AND status = 'active'
        AND describer_spoke = 0
+     RETURNING game_id`,
+    [new Date().toISOString(), gameId, roundNumber],
+  );
+  return Boolean(rows[0]);
+}
+
+export async function markSozWordRevealed(
+  gameId: string,
+  roundNumber: number,
+): Promise<boolean> {
+  const { rows } = await getPool().query<{ game_id: string }>(
+    `UPDATE playx_soz_games
+     SET word_revealed = 1,
+         updated_at = $1
+     WHERE game_id = $2
+       AND round_number = $3
+       AND status = 'active'
+       AND word_revealed = 0
      RETURNING game_id`,
     [new Date().toISOString(), gameId, roundNumber],
   );

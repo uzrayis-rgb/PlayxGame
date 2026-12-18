@@ -13,6 +13,7 @@ import {
   leaveSozGame,
   markBotPmUserStarted,
   markSozDescriberSpoke,
+  markSozWordRevealed,
   pauseSozGame,
   resumeSozGame,
   setSozLobbyMessageId,
@@ -294,7 +295,7 @@ async function editGroupMessage(
   messageId: number,
   text: string,
   replyMarkup?: Record<string, unknown>,
-): Promise<void> {
+): Promise<boolean> {
   const body: Record<string, unknown> = {
     chat_id: chatId,
     message_id: messageId,
@@ -303,7 +304,10 @@ async function editGroupMessage(
     disable_web_page_preview: true,
   };
   if (replyMarkup) body.reply_markup = replyMarkup;
-  await activeTransport.callApi('editMessageText', body).catch(() => {});
+  const res = await activeTransport
+    .callApi('editMessageText', body)
+    .catch(() => ({ ok: false }));
+  return Boolean(res.ok);
 }
 
 async function answerCallback(
@@ -336,14 +340,8 @@ function buildLobbyPayload(
           .join('\n');
 
   const text = [
-    '🎯 <b>PLAYX GAME · YASHIRIN SO‘Z</b>',
-    '📝 <b>O‘yinchilarni ro‘yxatga olish</b>',
-    'Bir o‘yinchi maxfiy o‘zbekcha so‘zni aytmasdan tushuntiradi — qolganlar guruhda topadi!',
-    `👑 Tashabbuskor: <b>${escapeHtml(game.hostName)}</b>`,
-    `👥 O‘yinchilar soni: <b>${activePlayers.length}</b> ta (kamida ${SOZ_MIN_PLAYERS} ta)`,
+    `<b>Yashirin So‘z</b> · Ishtirokchilar (${activePlayers.length}/${SOZ_MIN_PLAYERS}+):`,
     playerLines,
-    '🔒 <b>Muhim:</b> Qo‘shilishdan oldin har bir o‘yinchi botning shaxsiy chatini ochib <b>/start</b> bosishi shart.',
-    '🛡 O‘yinni faqat guruh administratorlari boshlashi mumkin.',
   ].join('\n\n');
 
   const rows: Array<Array<Record<string, unknown>>> = [
@@ -388,68 +386,45 @@ function buildActiveRoundPayload(
   players: SozPlayerRecord[],
 ): { text: string; reply_markup: Record<string, unknown> } {
   const describer = players.find((p) => p.telegramId === game.describerTelegramId);
-  const describerMention = describer
-    ? formatUzMention(describer)
-    : `O‘yinchi ${game.describerTelegramId ?? ''}`;
+  const describerName = describer
+    ? escapeHtml(describer.displayName)
+    : `Ishtirokchi ${game.describerTelegramId ?? ''}`;
 
-  const activeCount = players.filter((p) => p.active).length;
-
-  let remainingSec = Math.round(SOZ_ROUND_DURATION_MS / 1000);
-  if (game.status === 'paused' && game.pausedRemainingMs) {
-    remainingSec = Math.max(1, Math.round(game.pausedRemainingMs / 1000));
-  } else if (game.roundEndsAt) {
-    const ms = Date.parse(game.roundEndsAt) - Date.now();
-    remainingSec = Math.max(1, Math.round(ms / 1000));
-  }
+  const text = `Hozirgi navbat: <b>${describerName}</b>`;
 
   if (game.status === 'paused') {
-    const text = [
-      '⏸ <b>YASHIRIN SO‘Z — O‘YIN PAUZADA</b>',
-      `🎲 Raund #${game.roundNumber} · 🎙 Tushuntiruvchi: ${describerMention}`,
-      `⏱ Qolgan vaqt: <b>${formatDurationMmSs(remainingSec)}</b> · 👥 Faol o‘yinchilar: <b>${activeCount}</b>`,
-      `📊 <b>Joriy natijalar:</b>\n${formatScoreboardLines(players)}`,
-    ].join('\n\n');
-
     return {
       text,
       reply_markup: {
         inline_keyboard: [
-          [
-            { text: '▶️ Davom ettirish', callback_data: `soz:resume:${game.gameId}` },
-            { text: '🛑 O‘yinni to‘xtatish', callback_data: `soz:stop:${game.gameId}` },
-          ],
+          [{ text: '▶️ Davom ettirish', callback_data: `soz:resume:${game.gameId}` }],
         ],
       },
     };
   }
 
-  const text = [
-    `🕵️ <b>RAUND #${game.roundNumber} BOSHLANDI!</b>`,
-    `🎙 So‘z tushuntiruvchi: ${describerMention}`,
-    `👁 Tushuntiruvchi pastdagi <b>«👁 So'zni ko'rish»</b> tugmasini bosib yashirin so‘zni ko‘radi.\n💬 Qolgan o‘yinchilar, javobingizni guruhga yozing!`,
-    `⏱ Raund vaqti: <b>${remainingSec} soniya</b> (tushuntirishni boshlash uchun ${Math.round(SOZ_DESCRIBE_TIMEOUT_MS / 1000)} soniya)`,
-    `📊 <b>Hisob jadvali:</b>\n${formatScoreboardLines(players)}`,
-  ].join('\n\n');
+  const inlineKeyboard: Array<Array<Record<string, unknown>>> = [
+    [
+      {
+        text: 'So‘zni ko‘rish',
+        callback_data: `soz:reveal:${game.gameId}:${game.roundNumber}`,
+      },
+    ],
+  ];
+
+  if (game.wordRevealed) {
+    inlineKeyboard.push([
+      {
+        text: 'Keyingi ishtirokchi',
+        callback_data: `soz:next:${game.gameId}:${game.roundNumber}`,
+      },
+    ]);
+  }
 
   return {
     text,
     reply_markup: {
-      inline_keyboard: [
-        [
-          {
-            text: "👁 So'zni ko'rish",
-            callback_data: `soz:reveal:${game.gameId}:${game.roundNumber}`,
-          },
-        ],
-        [
-          { text: '⏸ Pauza', callback_data: `soz:pause:${game.gameId}` },
-          { text: '⏭ Keyingi o‘yinchi', callback_data: `soz:skip:${game.gameId}` },
-        ],
-        [
-          { text: '🛑 O‘yinni to‘xtatish', callback_data: `soz:stop:${game.gameId}` },
-          { text: '❌ O‘yindan chiqish', callback_data: `soz:leave:${game.gameId}` },
-        ],
-      ],
+      inline_keyboard: inlineKeyboard,
     },
   };
 }
@@ -469,13 +444,15 @@ async function clearRoundMessageButtons(
 }
 
 /**
- * Selects the next active describer (preferring winner if specified) and picks
- * a non-repeating Uzbek secret word without sending any DM or group message.
+ * Selects the next active describer deterministically in seat order (or winner if specified)
+ * and picks a fresh Uzbek secret word that differs from the previous word.
  */
 function selectNextDescriberAndWord(params: {
   activePlayers: SozPlayerRecord[];
   preferredTelegramId?: number | null;
+  currentDescriberId?: number | null;
   excludeTelegramId?: number | null;
+  excludeWord?: string | null;
   usedWords: string[];
 }): {
   player: SozPlayerRecord;
@@ -484,24 +461,41 @@ function selectNextDescriberAndWord(params: {
 } | null {
   if (params.activePlayers.length === 0) return null;
 
+  const ordered = [...params.activePlayers].sort(
+    (a, b) => a.seatNumber - b.seatNumber || a.telegramId - b.telegramId,
+  );
+
   let chosen: SozPlayerRecord | undefined;
   if (params.preferredTelegramId) {
-    chosen = params.activePlayers.find(
-      (p) => p.telegramId === params.preferredTelegramId,
+    chosen = ordered.find((p) => p.telegramId === params.preferredTelegramId);
+  }
+
+  if (!chosen && params.currentDescriberId) {
+    const idx = ordered.findIndex(
+      (p) => p.telegramId === params.currentDescriberId,
     );
+    if (idx >= 0) {
+      chosen = ordered[(idx + 1) % ordered.length];
+    }
   }
 
   if (!chosen) {
-    const pool = params.activePlayers.filter(
+    const pool = ordered.filter(
       (p) => p.telegramId !== params.excludeTelegramId,
     );
-    const candidates = pool.length > 0 ? pool : params.activePlayers;
-    chosen = candidates[crypto.randomInt(0, candidates.length)];
+    chosen = pool[0] ?? ordered[0];
   }
 
   if (!chosen) return null;
 
-  const wordEntry = pickNextSozWord(params.usedWords);
+  let wordEntry = pickNextSozWord(params.usedWords);
+  if (
+    params.excludeWord &&
+    wordEntry.word.toLowerCase() === params.excludeWord.toLowerCase()
+  ) {
+    wordEntry = pickNextSozWord([...params.usedWords, params.excludeWord]);
+  }
+
   return {
     player: chosen,
     word: wordEntry.word,
@@ -581,6 +575,7 @@ async function advanceRoundFlow(params: {
   preferredNextDescriberId?: number | null;
   excludeDescriberId?: number | null;
   transitionNotice?: string | null;
+  editInPlace?: boolean;
 }): Promise<void> {
   const activePlayers = params.players.filter((p) => p.active);
   if (activePlayers.length < 2) {
@@ -595,7 +590,9 @@ async function advanceRoundFlow(params: {
   const prepared = selectNextDescriberAndWord({
     activePlayers,
     preferredTelegramId: params.preferredNextDescriberId,
+    currentDescriberId: params.game.describerTelegramId,
     excludeTelegramId: params.excludeDescriberId,
+    excludeWord: params.game.secretWord,
     usedWords: params.game.usedWords,
   });
 
@@ -603,7 +600,7 @@ async function advanceRoundFlow(params: {
     await finalizeAndAnnounceGame({
       gameId: params.game.gameId,
       status: 'finished',
-      reasonText: '⚠️ Keyingi raund uchun faol o‘yinchi topilmadi.',
+      reasonText: '⚠️ Keyingi ishtirokchi topilmadi.',
     });
     return;
   }
@@ -625,13 +622,33 @@ async function advanceRoundFlow(params: {
 
   if (!adv.advanced || !adv.game) return;
 
+  const payload = buildActiveRoundPayload(adv.game, adv.players);
+
+  if (params.editInPlace && adv.game.roundMessageId && !params.transitionNotice) {
+    const edited = await editGroupMessage(
+      adv.game.chatId,
+      adv.game.roundMessageId,
+      payload.text,
+      payload.reply_markup,
+    );
+    if (edited) {
+      scheduleSozRoundTimers({
+        gameId: adv.game.gameId,
+        chatId: adv.game.chatId,
+        roundNumber: adv.game.roundNumber,
+        roundDelayMs: SOZ_ROUND_DURATION_MS,
+        describeDelayMs: SOZ_DESCRIBE_TIMEOUT_MS,
+      });
+      return;
+    }
+  }
+
   await clearRoundMessageButtons(adv.game.chatId, adv.game.roundMessageId);
 
   if (params.transitionNotice) {
     await sendGroupMessage(adv.game.chatId, params.transitionNotice);
   }
 
-  const payload = buildActiveRoundPayload(adv.game, adv.players);
   const roundMsgId = await sendGroupMessage(
     adv.game.chatId,
     payload.text,
@@ -665,8 +682,7 @@ async function handleRoundTimeout(
     players,
     winnerTelegramId: null,
     excludeDescriberId: game.describerTelegramId,
-    transitionNotice:
-      '⌛ <b>Vaqt tugadi!</b> Hech kim yashirin so‘zni topa olmadi. Navbat keyingi o‘yinchiga o‘tadi!',
+    editInPlace: true,
   });
 }
 
@@ -686,19 +702,13 @@ async function handleDescribeInactivityTimeout(
 
   clearSozGameTimers(gameId);
   const players = await getSozPlayers(gameId);
-  const oldDescriber = players.find(
-    (p) => p.telegramId === game.describerTelegramId,
-  );
-  const mention = oldDescriber
-    ? formatUzMention(oldDescriber)
-    : `O‘yinchi ${game.describerTelegramId ?? ''}`;
 
   await advanceRoundFlow({
     game,
     players,
     winnerTelegramId: null,
     excludeDescriberId: game.describerTelegramId,
-    transitionNotice: `⏰ ${mention} belgilangan vaqt ichida so‘zni tushuntirmadi — navbat avtomatik ravishda boshqa o‘yinchiga o‘tkazildi!`,
+    editInPlace: true,
   });
 }
 
@@ -807,10 +817,8 @@ export async function handleSozTextCommand(msg: {
     await sendGroupMessage(
       msg.chat.id,
       [
-        '📖 <b>YASHIRIN SO‘Z — QOIDALAR VA BUYRUQLAR</b>',
-        '1️⃣ Guruhda <b>/soz</b> orqali ro‘yxat ochiladi. Kamida 3 ta o‘yinchi yig‘ilishi kerak.\n2️⃣ Qo‘shilish uchun avval botda <b>/start</b> bosing.\n3️⃣ Faqat guruh adminlari <b>«▶️ O‘yinni boshlash»</b> tugmasini bosa oladi.\n4️⃣ Tanlangan o‘yinchi guruhdagi <b>«👁 So\'zni ko\'rish»</b> tugmasini bosib maxfiy so‘zni faqat o‘zi ko‘rinadigan oynada bilib oladi.\n5️⃣ U guruhda so‘zning o‘zini aytmasdan tushuntiradi, qolganlar topadi!\n6️⃣ Birinchi to‘g‘ri topgan +1 ochko oladi va keyingi raund tushuntiruvchisiga aylanadi.',
-        '⌨️ <b>Buyruqlar:</b>\n• <code>/soz</code> — O‘yin ochish\n• <code>/sozholat</code> — Joriy raund va hisob\n• <code>/soztoxtat</code> — O‘yinni to‘xtatish (admin)',
-        'ℹ️ <i>Eslatma: Bot guruhdagi javoblarni o‘qishi uchun uni guruh admini qiling yoki @BotFather da Privacy Mode ni o‘chiring.</i>',
+        '<b>Yashirin So‘z — buyruqlar:</b>',
+        '• <code>/soz</code> — O‘yin ochish\n• <code>/sozholat</code> — Hozirgi navbat\n• <code>/soztoxtat</code> — O‘yinni to‘xtatish (admin)',
       ].join('\n\n'),
     );
     return true;
@@ -1000,11 +1008,7 @@ export async function handleSozGroupMessage(msg: {
         players: updatedProjected,
         winnerTelegramId: senderPlayer.telegramId,
         preferredNextDescriberId: senderPlayer.telegramId,
-        transitionNotice: [
-          `🎉 <b>TO‘G‘RI JAVOB!</b>`,
-          `🏆 ${formatUzMention(senderPlayer)} yashirin so‘zni birinchi bo‘lib to‘g‘ri topdi va <b>+1 ochko</b> oldi!`,
-          `🎯 Endi navbat ${formatUzMention(senderPlayer)} da — yangi raunddagi <b>«👁 So'zni ko'rish»</b> tugmasini bosing!`,
-        ].join('\n\n'),
+        transitionNotice: `🏆 ${formatUzMention(senderPlayer)} to‘g‘ri topdi! (+1 ochko)`,
       });
       return true;
     }
@@ -1137,25 +1141,66 @@ export async function handleSozCallbackQuery(
         return;
       }
       if (game.status !== 'active') {
-        await answerCallback(
-          query.id,
-          '⏸ O‘yin hozir pauzada. Davom ettirilgandan keyin so‘zni ko‘rishingiz mumkin.',
-          true,
-        );
+        await answerCallback(query.id, '⏸ O‘yin pauzada.', true);
         return;
       }
       if (!game.secretWord) {
-        await answerCallback(query.id, '⚠️ Bu raund uchun yashirin so‘z topilmadi.', true);
+        await answerCallback(query.id, '⚠️ So‘z topilmadi.', true);
         return;
       }
 
-      const categoryLine = game.secretCategory ? `\n📂 Kategoriya: ${game.secretCategory}` : '';
-      const alertText = [
-        '🔐 Sizning yashirin so‘zingiz:',
-        `«${game.secretWord}»${categoryLine}`,
-        '🤫 So‘zni guruhda aytmasdan tushuntiring!',
-      ].join('\n');
+      const alertText = `Sizning so‘zingiz: ${game.secretWord}`;
       await answerCallback(query.id, alertText, true);
+
+      if (!game.wordRevealed) {
+        await markSozWordRevealed(game.gameId, game.roundNumber);
+        const players = await getSozPlayers(game.gameId);
+        const updatedPayload = buildActiveRoundPayload(
+          { ...game, wordRevealed: true },
+          players,
+        );
+        if (game.roundMessageId) {
+          await activeTransport
+            .callApi('editMessageReplyMarkup', {
+              chat_id: game.chatId,
+              message_id: game.roundMessageId,
+              reply_markup: updatedPayload.reply_markup,
+            })
+            .catch(() => {});
+        }
+      }
+      return;
+    }
+
+    if (action === 'next') {
+      const roundParam = parts[3] ? Number(parts[3]) : null;
+      if (game.status !== 'active') {
+        await answerCallback(query.id, 'ℹ️ Faol o‘yin topilmadi.', true);
+        return;
+      }
+      if (game.describerTelegramId === null || query.from.id !== game.describerTelegramId) {
+        await answerCallback(query.id, '⛔ Bu sizning navbatingiz emas!', true);
+        return;
+      }
+      if (
+        roundParam !== null &&
+        Number.isFinite(roundParam) &&
+        roundParam !== game.roundNumber
+      ) {
+        await answerCallback(query.id, '⛔ Bu navbat allaqachon o‘tgan!', true);
+        return;
+      }
+
+      clearSozGameTimers(game.gameId);
+      await answerCallback(query.id);
+      const players = await getSozPlayers(game.gameId);
+      await advanceRoundFlow({
+        game,
+        players,
+        winnerTelegramId: null,
+        excludeDescriberId: game.describerTelegramId,
+        editInPlace: true,
+      });
       return;
     }
 
@@ -1365,13 +1410,19 @@ export async function handleSozCallbackQuery(
         return;
       }
 
-      await answerCallback(query.id, '🚀 O‘yin boshlandi!', false);
+      await answerCallback(query.id);
       if (started.game.lobbyMessageId) {
-        await editGroupMessage(
-          started.game.chatId,
-          started.game.lobbyMessageId,
-          `✅ <b>Yashirin So‘z o‘yini boshlandi!</b>\n👥 Ishtirokchilar: <b>${activePlayers.length}</b> ta`,
-        );
+        await activeTransport
+          .callApi('deleteMessage', {
+            chat_id: started.game.chatId,
+            message_id: started.game.lobbyMessageId,
+          })
+          .catch(async () => {
+            await clearRoundMessageButtons(
+              started.game!.chatId,
+              started.game!.lobbyMessageId,
+            );
+          });
       }
 
       const payload = buildActiveRoundPayload(started.game, started.players);
@@ -1503,15 +1554,14 @@ export async function handleSozCallbackQuery(
       }
 
       clearSozGameTimers(game.gameId);
-      await answerCallback(query.id, '⏭ Keyingi o‘yinchiga o‘tilmoqda...', false);
+      await answerCallback(query.id);
       const players = await getSozPlayers(game.gameId);
       await advanceRoundFlow({
         game,
         players,
         winnerTelegramId: null,
         excludeDescriberId: game.describerTelegramId,
-        transitionNotice:
-          '⏭ Administrator qarori bilan raund o‘tkazib yuborildi. Navbat keyingi o‘yinchiga o‘tkazildi!',
+        editInPlace: true,
       });
       return;
     }

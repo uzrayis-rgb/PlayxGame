@@ -24,7 +24,7 @@ const UZ_STEPS = [
   'PLAYX GAME botini Telegram guruhingizga qo‘shing. Bot guruhdagi javoblarni o‘qiy olishi uchun uni guruh admini qiling yoki @BotFather da Group Privacy ni o‘chiring.',
   'Har bir ishtirokchi guruhda o‘yinga qo‘shilishdan oldin botning shaxsiy chatini ochib /start tugmasini bosishi shart.',
   'Guruhda /soz buyrug‘ini yuboring, kamida 3 ta o‘yinchi «➕ O‘yinga qo‘shilish» tugmasini bossin.',
-  'Guruh administratori «▶️ O‘yinni boshlash» tugmasini bosadi — navbati kelgan o‘yinchi «👁 So\'zni ko\'rish» tugmasini bosib yashirin so‘zni faqat o‘ziga ko‘rinadigan oynada oladi va guruhda izohlaydi!',
+  'Guruh administratori «▶️ O‘yinni boshlash» tugmasini bosadi — navbati kelgan ishtirokchi «So‘zni ko‘rish» tugmasini bosib o‘z so‘zini ko‘radi va keyin «Keyingi ishtirokchi» tugmasi orqali navbatni uzatadi!',
 ];
 
 const UZ_COMMANDS = [
