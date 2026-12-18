@@ -143,6 +143,8 @@ export function verifyTelegramWebhookSecret(headerValue: unknown): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
+let lastWebhookRegisteredBase: string | null = null;
+
 export async function ensureTelegramBotWebhook(appUrlRaw?: string | null): Promise<void> {
   const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim() || '';
   if (!botToken) return;
@@ -154,10 +156,13 @@ export async function ensureTelegramBotWebhook(appUrlRaw?: string | null): Promi
       return;
     }
     const cleanBase = base.replace(/\/+$/, '');
+    if (lastWebhookRegisteredBase === cleanBase) {
+      return;
+    }
     const webhookUrl = `${cleanBase}/api/telegram/webhook`;
     const secretToken = getTelegramWebhookSecretToken(botToken);
 
-    await callTelegramBotApi(
+    const res = await callTelegramBotApi(
       botToken,
       'setWebhook',
       {
@@ -167,6 +172,13 @@ export async function ensureTelegramBotWebhook(appUrlRaw?: string | null): Promi
       },
       true,
     );
+
+    if (res.ok) {
+      lastWebhookRegisteredBase = cleanBase;
+      console.log(`Telegram bot webhook successfully set to: ${webhookUrl}`);
+    } else {
+      console.warn(`Failed to set Telegram webhook: ${res.description || 'Unknown error'}`);
+    }
 
     await callTelegramBotApi(
       botToken,
