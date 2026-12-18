@@ -1517,6 +1517,20 @@ export function usePlatformSession() {
     [sendWs],
   );
 
+  const declineUnoRematch = useCallback(
+    (roomId: string) => {
+      sendWs({ type: 'UNO_DECLINE_REMATCH', roomId });
+    },
+    [sendWs],
+  );
+
+  const setUnoPaused = useCallback(
+    (roomId: string, paused: boolean) => {
+      sendWs({ type: 'UNO_SET_PAUSED', roomId, paused });
+    },
+    [sendWs],
+  );
+
   const challengeFriendToUno = useCallback(
     (targetPlayerId: string, playerCount: UnoPlayerCount) => {
       setState((prev) => ({ ...prev, roomError: null }));
@@ -1665,6 +1679,8 @@ export function usePlatformSession() {
     catchUno,
     respondWild4Challenge,
     offerUnoRematch,
+    declineUnoRematch,
+    setUnoPaused,
     challengeFriendToUno,
     fetchUnoLeaderboard,
   };

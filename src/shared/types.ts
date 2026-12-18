@@ -302,6 +302,8 @@ export type WsClientMessage =
   | { type: 'UNO_CATCH_UNO'; roomId: string; targetSeat: number }
   | { type: 'UNO_RESPOND_WILD4'; roomId: string; challenge: boolean }
   | { type: 'UNO_OFFER_REMATCH'; roomId: string }
+  | { type: 'UNO_DECLINE_REMATCH'; roomId: string }
+  | { type: 'UNO_SET_PAUSED'; roomId: string; paused: boolean }
   | { type: 'UNO_CHALLENGE_FRIEND'; targetPlayerId: string; playerCount: UnoPlayerCount };
 
 export type WsServerMessage =
@@ -579,5 +581,8 @@ export interface UnoClientRoomState {
   winnerName: string | null;
   results: UnoMatchResultEntry[];
   rematchVotes: string[];
+  rematchDeclinedBy: string | null;
+  matchSeq: number;
+  paused: boolean;
   serverTimeMs: number;
 }

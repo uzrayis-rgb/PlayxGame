@@ -112,7 +112,10 @@ interface InternalUnoRoom {
   winnerName: string | null;
   results: UnoMatchResultEntry[];
   rematchVotes: Set<string>;
+  rematchDeclinedBy: string | null;
   matchSeq: number;
+  paused: boolean;
+  pausedRemainingMs: number | null;
   botActionTimer?: ReturnType<typeof setTimeout>;
   botUnoTimer?: ReturnType<typeof setTimeout>;
   botCatchTimer?: ReturnType<typeof setTimeout>;
@@ -308,6 +311,9 @@ export function serializeUnoRoomForPlayer(
     winnerName: room.winnerName,
     results: room.results,
     rematchVotes: Array.from(room.rematchVotes),
+    rematchDeclinedBy: room.rematchDeclinedBy,
+    matchSeq: room.matchSeq,
+    paused: room.paused,
     serverTimeMs: Date.now(),
   };
 }
@@ -347,6 +353,9 @@ function dealInitialCardsForRoom(room: InternalUnoRoom): void {
   room.winnerName = null;
   room.results = [];
   room.rematchVotes.clear();
+  room.rematchDeclinedBy = null;
+  room.paused = false;
+  room.pausedRemainingMs = null;
   room.status = 'playing';
   room.lastActionType = 'start';
   room.lastActionText = `Игра началась! Первая карта: ${formatUnoCardLabelRu(initial.topCard)}`;
@@ -502,11 +511,17 @@ async function finishUnoGame(
   }
 }
 
-function advanceTurnOrSchedule(room: InternalUnoRoom): void {
+function advanceTurnOrSchedule(room: InternalUnoRoom, overrideDurationMs?: number): void {
   clearRoomTimers(room);
-  if (room.status !== 'playing') return;
+  if (room.status !== 'playing' || room.paused) return;
 
-  room.turnStartedAt = Date.now();
+  const effectiveTimeoutMs =
+    typeof overrideDurationMs === 'number'
+      ? Math.max(1500, overrideDurationMs)
+      : room.turnDurationMs;
+
+  room.turnStartedAt =
+    Date.now() - Math.max(0, room.turnDurationMs - effectiveTimeoutMs);
   room.thinkingSeat = null;
 
   const activePlayer = room.players[room.currentTurnSeat];
@@ -532,10 +547,10 @@ function advanceTurnOrSchedule(room: InternalUnoRoom): void {
 
     // Human target gets turnDurationMs to decide Accept / Challenge Bluff (defaults to Accept on timeout)
     room.turnTimeoutTimer = setTimeout(() => {
-      if (room.status === 'playing' && room.wild4Challenge) {
+      if (room.status === 'playing' && !room.paused && room.wild4Challenge) {
         applyWild4Decision(room, room.wild4Challenge.targetPlayerId, false);
       }
-    }, room.turnDurationMs);
+    }, effectiveTimeoutMs);
     return;
   }
 
@@ -620,14 +635,14 @@ function advanceTurnOrSchedule(room: InternalUnoRoom): void {
 
   // Human turn timer: auto-draw/pass if human times out so multiplayer tables never freeze
   room.turnTimeoutTimer = setTimeout(() => {
-    if (room.status !== 'playing') return;
+    if (room.status !== 'playing' || room.paused) return;
     if (room.currentTurnSeat !== activePlayer.seat) return;
     if (room.drawnPlayableCardId) {
       applyPassTurn(room, activePlayer.playerId, true);
     } else {
       applyDrawCardAndAutoAdvanceOnTimeout(room, activePlayer.playerId);
     }
-  }, room.turnDurationMs);
+  }, effectiveTimeoutMs);
 }
 
 function applyDrawCardAndAutoAdvanceOnTimeout(
@@ -670,6 +685,9 @@ function applyPlayCard(
 ): { ok: true } | { ok: false; error: string } {
   if (room.status !== 'playing') {
     return { ok: false, error: 'Партия сейчас не активна.' };
+  }
+  if (room.paused) {
+    return { ok: false, error: 'Игра на паузе. Нажмите «Продолжить».' };
   }
   if (room.wild4Challenge) {
     return { ok: false, error: 'Сначала дождитесь ответа на карту +4.' };
@@ -744,6 +762,27 @@ function applyPlayCard(
 
   // Victory immediately when player sheds their final card!
   if (player.hand.length === 0) {
+    if (card.value === 'draw2' || card.value === 'wild4') {
+      const nextSeat = stepSeatIndex(
+        room.currentTurnSeat,
+        room.players.length,
+        room.direction,
+        1,
+      );
+      const nextPlayer = room.players[nextSeat];
+      if (nextPlayer && nextPlayer.playerId !== player.playerId) {
+        const penalty = card.value === 'wild4' ? 4 : 2;
+        const drawRes = drawFromUnoPiles(room.drawPile, room.discardPile, penalty);
+        room.drawPile = drawRes.drawPile;
+        room.discardPile = drawRes.discardPile;
+        nextPlayer.hand.push(...drawRes.drawn);
+      }
+    }
+    if (isWildCard(card) && resolvedChosenColor) {
+      room.activeColor = resolvedChosenColor;
+    } else if (card.color !== 'wild') {
+      room.activeColor = card.color as UnoColor;
+    }
     void finishUnoGame(
       room,
       player,
@@ -961,6 +1000,9 @@ function applyDrawCard(
   if (room.status !== 'playing') {
     return { ok: false, error: 'Партия сейчас не активна.' };
   }
+  if (room.paused) {
+    return { ok: false, error: 'Игра на паузе. Нажмите «Продолжить».' };
+  }
   if (room.wild4Challenge) {
     return { ok: false, error: 'Сначала ответьте на карту +4.' };
   }
@@ -1035,6 +1077,9 @@ function applyPassTurn(
 ): { ok: true } | { ok: false; error: string } {
   if (room.status !== 'playing') {
     return { ok: false, error: 'Партия сейчас не активна.' };
+  }
+  if (room.paused) {
+    return { ok: false, error: 'Игра на паузе. Нажмите «Продолжить».' };
   }
   const player = room.players[room.currentTurnSeat];
   if (!player || player.playerId !== playerId) {
@@ -1236,7 +1281,10 @@ async function createUnoRoomInternal(params: {
     winnerName: null,
     results: [],
     rematchVotes: new Set(),
+    rematchDeclinedBy: null,
     matchSeq: 1,
+    paused: false,
+    pausedRemainingMs: null,
     disconnectTimers: new Map(),
     updatedAt: now,
   };
@@ -1996,6 +2044,30 @@ export async function handleUnoWsMessage(
         return true;
       }
 
+      if (room.status === 'finished') {
+        if (room.mode !== 'bots') {
+          const leaver = room.players.find((p) => p.playerId === playerId);
+          room.rematchVotes.delete(playerId);
+          if (!room.rematchDeclinedBy && leaver) {
+            room.rematchDeclinedBy = leaver.displayName;
+            room.updatedAt = Date.now();
+          }
+          for (const p of room.players) {
+            if (
+              !p.isBot &&
+              p.playerId !== playerId &&
+              playerActiveUnoRoomId.get(p.playerId) === room.roomId
+            ) {
+              sendToPlayerDirect(p.playerId, {
+                type: 'UNO_ROOM_STATE',
+                room: serializeUnoRoomForPlayer(room, p.playerId),
+              });
+            }
+          }
+        }
+        return true;
+      }
+
       if (room.status === 'playing') {
         if (room.mode === 'bots') {
           clearRoomTimers(room);
@@ -2141,6 +2213,23 @@ export async function handleUnoWsMessage(
       const participant = room.players.find((p) => p.playerId === playerId);
       if (!participant || participant.isBot) return true;
 
+      if (room.rematchDeclinedBy) {
+        sendWsDirect(ws, {
+          type: 'ERROR',
+          message: `${room.rematchDeclinedBy} уже отклонил реванш.`,
+        });
+        sendWsDirect(ws, {
+          type: 'UNO_ROOM_STATE',
+          room: serializeUnoRoomForPlayer(room, playerId),
+        });
+        return true;
+      }
+
+      // Strict idempotency: never process duplicate rematch offers from the same player
+      if (room.rematchVotes.has(playerId)) {
+        return true;
+      }
+
       room.rematchVotes.add(playerId);
       const humanPlayers = room.players.filter((p) => !p.isBot);
       const allHumansAccepted = humanPlayers.every((p) =>
@@ -2149,7 +2238,6 @@ export async function handleUnoWsMessage(
 
       if (allHumansAccepted) {
         room.matchSeq += 1;
-        // Ensure all human players still point active room to this room
         for (const p of humanPlayers) {
           playerActiveUnoRoomId.set(p.playerId, room.roomId);
         }
@@ -2163,6 +2251,48 @@ export async function handleUnoWsMessage(
       }
 
       broadcastUnoRoomState(room);
+      return true;
+    }
+
+    case 'UNO_DECLINE_REMATCH': {
+      const room = unoRoomsById.get(rawMsg.roomId);
+      if (!room || room.status !== 'finished') return true;
+      const participant = room.players.find((p) => p.playerId === playerId);
+      if (!participant || participant.isBot) return true;
+
+      if (!room.rematchDeclinedBy) {
+        room.rematchVotes.clear();
+        room.rematchDeclinedBy = participant.displayName;
+        room.updatedAt = Date.now();
+        broadcastUnoRoomState(room);
+      }
+      return true;
+    }
+
+    case 'UNO_SET_PAUSED': {
+      const room = unoRoomsById.get(rawMsg.roomId);
+      if (!room || room.status !== 'playing' || room.mode !== 'bots') return true;
+      if (!room.players.some((p) => p.playerId === playerId)) return true;
+
+      const wantPause = Boolean(rawMsg.paused);
+      if (wantPause && !room.paused) {
+        const elapsed = room.turnStartedAt
+          ? Math.max(0, Date.now() - room.turnStartedAt)
+          : 0;
+        room.pausedRemainingMs = Math.max(1500, room.turnDurationMs - elapsed);
+        room.paused = true;
+        room.thinkingSeat = null;
+        clearRoomTimers(room);
+        room.updatedAt = Date.now();
+        broadcastUnoRoomState(room);
+      } else if (!wantPause && room.paused) {
+        const remaining = room.pausedRemainingMs ?? room.turnDurationMs;
+        room.paused = false;
+        room.pausedRemainingMs = null;
+        room.updatedAt = Date.now();
+        advanceTurnOrSchedule(room, remaining);
+        broadcastUnoRoomState(room);
+      }
       return true;
     }
 

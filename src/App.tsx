@@ -109,10 +109,19 @@ export default function App() {
   }, [session.refreshProfileAndHistory]);
 
   const handleExitUnoToHome = useCallback(() => {
-    session.clearUnoRoomLocally();
+    if (session.unoRoom?.roomId) {
+      session.leaveUnoRoom(session.unoRoom.roomId);
+    } else {
+      session.clearUnoRoomLocally();
+    }
     session.refreshProfileAndHistory();
     setActiveTab('home');
-  }, [session.clearUnoRoomLocally, session.refreshProfileAndHistory]);
+  }, [
+    session.unoRoom?.roomId,
+    session.leaveUnoRoom,
+    session.clearUnoRoomLocally,
+    session.refreshProfileAndHistory,
+  ]);
 
   const handleSelectTab = useCallback(
     (tab: MainTabId) => {
@@ -266,6 +275,8 @@ export default function App() {
         onCatchUno={session.catchUno}
         onRespondWild4Challenge={session.respondWild4Challenge}
         onOfferRematch={session.offerUnoRematch}
+        onDeclineRematch={session.declineUnoRematch}
+        onSetPaused={session.setUnoPaused}
         onExitToHome={handleExitUnoToHome}
       />
     );
