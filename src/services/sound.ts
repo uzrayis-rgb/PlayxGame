@@ -1,11 +1,18 @@
 type SoundEffect =
   | 'select'
+  | 'click'
+  | 'open'
+  | 'back'
+  | 'start'
   | 'move'
   | 'capture'
   | 'king'
   | 'win'
   | 'lose'
   | 'draw'
+  | 'turn'
+  | 'rematch'
+  | 'error'
   | 'uno_card'
   | 'uno_draw'
   | 'uno_special'
@@ -14,6 +21,7 @@ type SoundEffect =
 
 let audioCtx: AudioContext | null = null;
 let soundEnabled = true;
+let unlocked = false;
 
 export function setAudioEnabled(enabled: boolean): void {
   soundEnabled = enabled;
@@ -88,7 +96,20 @@ export function playGameSound(effect: SoundEffect): void {
   try {
     switch (effect) {
       case 'select':
-        playTone(420, 0.045, 'sine', 0.04, 0, 520);
+      case 'click':
+        playTone(560, 0.035, 'sine', 0.05, 0, 420);
+        break;
+      case 'open':
+        playTone(340, 0.07, 'sine', 0.07, 0, 560);
+        playTone(680, 0.09, 'sine', 0.05, 0.05, 820);
+        break;
+      case 'back':
+        playTone(480, 0.05, 'triangle', 0.06, 0, 320);
+        break;
+      case 'start':
+        playTone(440, 0.1, 'sine', 0.08, 0);
+        playTone(554.37, 0.1, 'sine', 0.08, 0.08);
+        playTone(659.25, 0.18, 'sine', 0.1, 0.16);
         break;
       case 'move':
         playTone(220, 0.065, 'triangle', 0.09, 0, 140);
@@ -116,6 +137,16 @@ export function playGameSound(effect: SoundEffect): void {
         playTone(440, 0.12, 'sine', 0.06, 0);
         playTone(440, 0.16, 'sine', 0.06, 0.13);
         break;
+      case 'turn':
+        playTone(587.33, 0.09, 'sine', 0.07, 0, 740);
+        break;
+      case 'rematch':
+        playTone(523.25, 0.09, 'sine', 0.08, 0);
+        playTone(783.99, 0.14, 'sine', 0.09, 0.08);
+        break;
+      case 'error':
+        playTone(190, 0.14, 'sawtooth', 0.07, 0, 140);
+        break;
       case 'uno_card':
         playTone(520, 0.055, 'triangle', 0.08, 0, 680);
         break;
@@ -138,4 +169,44 @@ export function playGameSound(effect: SoundEffect): void {
   } catch {
     // Safe no-op
   }
+}
+
+// Global click & interaction listener for all buttons & tabs
+if (typeof window !== 'undefined') {
+  const handleGlobalClick = (e: MouseEvent) => {
+    if (!soundEnabled) return;
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    const clickable = target.closest('button, [role="button"], a, input[type="checkbox"], input[type="radio"]');
+    if (clickable) {
+      playGameSound('click');
+    }
+  };
+
+  const unlockAudio = () => {
+    if (unlocked) return;
+    try {
+      const ctx = getAudioContext();
+      if (ctx) {
+        if (ctx.state === 'suspended') {
+          ctx.resume().catch(() => {});
+        }
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        gain.gain.setValueAtTime(0.00001, ctx.currentTime);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + 0.001);
+        unlocked = true;
+      }
+    } catch {
+      // Ignore
+    }
+  };
+
+  window.addEventListener('click', handleGlobalClick, { capture: true, passive: true });
+  ['click', 'touchstart', 'keydown'].forEach((evt) => {
+    window.addEventListener(evt, unlockAudio, { once: true, passive: true });
+  });
 }
