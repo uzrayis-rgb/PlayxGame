@@ -17,6 +17,7 @@ import type { CheckersDifficulty } from '../shared/types';
 import { GameCover } from './HomeScreen';
 import { MafiaGuideModal } from './MafiaGuideModal';
 import { HiddenWordGuideModal } from './HiddenWordGuideModal';
+import { UnoCardIcon } from '../games/uno/UnoCardView';
 import { triggerHaptic } from '../services/telegram';
 
 interface GamesViewProps {
@@ -26,6 +27,7 @@ interface GamesViewProps {
   onJoinMatchmaking: () => void;
   onCreatePrivateRoom: () => void;
   onStartLocalOrBot: (mode: 'bot' | 'local', difficulty: CheckersDifficulty) => void;
+  onOpenUnoLobby: () => void;
 }
 
 export function GamesView({
@@ -35,12 +37,14 @@ export function GamesView({
   onJoinMatchmaking,
   onCreatePrivateRoom,
   onStartLocalOrBot,
+  onOpenUnoLobby,
 }: GamesViewProps) {
   const [comingSoonGame, setComingSoonGame] =
     useState<PlatformGameDefinition | null>(null);
   const [mafiaModalOpen, setMafiaModalOpen] = useState(false);
   const [hiddenWordModalOpen, setHiddenWordModalOpen] = useState(false);
   const checkersGame = PLATFORM_GAMES.find((g) => g.id === 'checkers')!;
+  const unoGame = PLATFORM_GAMES.find((g) => g.id === 'uno')!;
   const mafiaGame = PLATFORM_GAMES.find((g) => g.id === 'mafia')!;
   const hiddenWordGame = PLATFORM_GAMES.find((g) => g.id === 'hidden_word')!;
   const upcomingGames = PLATFORM_GAMES.filter((g) => g.status === 'coming_soon');
@@ -138,6 +142,50 @@ export function GamesView({
               >
                 <Users className="h-4 w-4 text-amber-300" />
                 <span>На 1 экране</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Featured Active Game: UNO */}
+      <section className="overflow-hidden rounded-3xl border border-indigo-400/40 bg-gradient-to-br from-[#161529] via-[#12131a] to-[#12131a] shadow-xl">
+        <div className="grid grid-cols-1 lg:grid-cols-12">
+          <div className="relative aspect-[16/9] overflow-hidden lg:col-span-5 lg:aspect-auto lg:min-h-[250px]">
+            <GameCover game={unoGame} />
+            <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#12131a] via-black/30 to-transparent lg:bg-gradient-to-r lg:from-transparent lg:to-[#12131a]" />
+            <div className="absolute top-3.5 left-3.5 flex items-center gap-2">
+              <UnoCardIcon className="h-9 w-9 drop-shadow-lg" />
+              <div className="rounded-lg bg-emerald-500/20 px-2.5 py-1 text-xs font-bold text-emerald-300 ring-1 ring-emerald-400/40 backdrop-blur-md">
+                Доступна сейчас · 2–4 игрока
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-col justify-between p-5 sm:p-6 lg:col-span-7">
+            <div>
+              <h2 className="font-display text-2xl font-extrabold text-white">
+                {unoGame.title} · {unoGame.tagline}
+              </h2>
+              <p className="mt-1 text-sm leading-relaxed text-slate-300">
+                {unoGame.description}
+              </p>
+              <p className="mt-2 text-xs text-slate-400">
+                Друзья, случайный подбор и боты · Все специальные карты и очки UNO
+              </p>
+            </div>
+
+            <div className="mt-5 flex flex-wrap gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  triggerHaptic('move');
+                  onOpenUnoLobby();
+                }}
+                className="flex min-h-[48px] flex-1 items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 px-5 text-xs font-extrabold whitespace-nowrap text-white shadow-lg shadow-violet-950/60 transition-colors hover:from-violet-500 hover:to-indigo-500"
+              >
+                <Play className="h-4 w-4 fill-current" />
+                <span>Играть в UNO (2 / 3 / 4 игрока)</span>
               </button>
             </div>
           </div>

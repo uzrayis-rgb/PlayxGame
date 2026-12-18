@@ -27,12 +27,20 @@ import {
   getFriendIds,
   getGameTableByInviteToken,
   getGameTableByRoomCode,
+  getSozPublicRoomSnapshotById,
   getTopLeaderboard,
   getUserById,
   isPlayerSubscriptionSatisfied,
   normalizeGameInviteToken,
   updateGameTableStatus,
 } from './db.ts';
+import {
+  handleUnoWsMessage,
+  initUnoManagerCallbacks,
+  isUnoWsMessage,
+  onUnoPlayerSocketConnected,
+  onUnoPlayerSocketDisconnected,
+} from './unoManager.ts';
 
 const INITIAL_CLOCK_MS = 5 * 60 * 1000; // 5:00 per player
 const CLOCK_INCREMENT_MS = 3 * 1000; // +3s per completed turn
@@ -86,6 +94,8 @@ const roomsById = new Map<string, InternalRoom>();
 const roomsByCode = new Map<string, InternalRoom>();
 const roomsByInviteToken = new Map<string, InternalRoom>();
 const playerActiveRoomId = new Map<string, string>();
+const sozRoomWatchers = new Map<string, Set<string>>();
+const playerWatchedSozGame = new Map<string, string>();
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
@@ -149,6 +159,45 @@ export function pushNotificationToPlayer(
     type: 'NOTIFICATION_PUSH',
     notification,
   });
+}
+
+initUnoManagerCallbacks({
+  sendToPlayer,
+  sendWs,
+  isPlayerOnline,
+  pushNotification: pushNotificationToPlayer,
+});
+
+function unwatchSozGameForPlayer(playerId: string): void {
+  const prevGameId = playerWatchedSozGame.get(playerId);
+  if (!prevGameId) return;
+  playerWatchedSozGame.delete(playerId);
+  const set = sozRoomWatchers.get(prevGameId);
+  if (set) {
+    set.delete(playerId);
+    if (set.size === 0) {
+      sozRoomWatchers.delete(prevGameId);
+    }
+  }
+}
+
+export async function broadcastSozGameRoom(gameId: string): Promise<void> {
+  const snapshot = await getSozPublicRoomSnapshotById(gameId);
+  const recipients = new Set<string>();
+  const watchers = sozRoomWatchers.get(gameId);
+  if (watchers) {
+    for (const pid of watchers) recipients.add(pid);
+  }
+  if (snapshot) {
+    for (const p of snapshot.players) {
+      recipients.add(`tg_${p.telegramId}`);
+    }
+  }
+  if (recipients.size === 0) return;
+  const msg: WsServerMessage = { type: 'SOZ_GAME_STATE', room: snapshot };
+  for (const pid of recipients) {
+    sendToPlayer(pid, msg);
+  }
 }
 
 async function notifyFriendsOnlineStatus(
@@ -554,6 +603,7 @@ export async function registerPlayerSocket(
   }
 
   broadcastOnlineCount();
+  await onUnoPlayerSocketConnected(playerId);
   if (wasOffline) {
     await notifyFriendsOnlineStatus(playerId, true);
   }
@@ -570,6 +620,7 @@ export async function unregisterPlayerSocket(
     if (set.size === 0) {
       playerSockets.delete(playerId);
       removeFromQueue(playerId);
+      unwatchSozGameForPlayer(playerId);
       wentOffline = true;
 
       // Start reconnect grace timer if player disconnected during an active match
@@ -606,6 +657,7 @@ export async function unregisterPlayerSocket(
 
   broadcastOnlineCount();
   if (wentOffline) {
+    await onUnoPlayerSocketDisconnected(playerId);
     await notifyFriendsOnlineStatus(playerId, false);
   }
 }
@@ -615,6 +667,11 @@ export async function handleWsClientMessage(
   ws: WebSocket,
   rawMsg: WsClientMessage,
 ): Promise<void> {
+  if (isUnoWsMessage(rawMsg)) {
+    const handled = await handleUnoWsMessage(playerId, ws, rawMsg);
+    if (handled) return;
+  }
+
   switch (rawMsg.type) {
     case 'PING': {
       sendWs(ws, { type: 'PONG', serverTimeMs: Date.now() });
@@ -1109,6 +1166,27 @@ export async function handleWsClientMessage(
         });
       }
       await broadcastRoomState(room);
+      return;
+    }
+
+    case 'WATCH_SOZ_GAME': {
+      const gameId = String(rawMsg.gameId ?? '').trim();
+      if (!gameId) return;
+      unwatchSozGameForPlayer(playerId);
+      let set = sozRoomWatchers.get(gameId);
+      if (!set) {
+        set = new Set();
+        sozRoomWatchers.set(gameId, set);
+      }
+      set.add(playerId);
+      playerWatchedSozGame.set(playerId, gameId);
+      const snapshot = await getSozPublicRoomSnapshotById(gameId);
+      sendWs(ws, { type: 'SOZ_GAME_STATE', room: snapshot });
+      return;
+    }
+
+    case 'UNWATCH_SOZ_GAME': {
+      unwatchSozGameForPlayer(playerId);
       return;
     }
   }

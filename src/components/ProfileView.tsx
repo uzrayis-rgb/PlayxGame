@@ -21,6 +21,7 @@ import type {
 } from '../shared/types';
 import { AVATAR_PRESETS, PlayerAvatar } from './PlayerAvatar';
 import { ReferralCompetitionCard } from './ReferralCompetitionCard';
+import { UnoCardIcon } from '../games/uno/UnoCardView';
 import {
   shareTelegramReferralLink,
   triggerHaptic,
@@ -331,6 +332,88 @@ export function ProfileView({
           </div>
         </div>
       </section>
+
+      {/* UNO Statistics Card */}
+      {(() => {
+        const uno = profile.unoStats ?? {
+          gamesPlayed: 0,
+          wins: 0,
+          losses: 0,
+          winRate: 0,
+          totalPoints: 0,
+          unoRating: 1200,
+          currentStreak: 0,
+          bestStreak: 0,
+          bestResultPoints: 0,
+        };
+        return (
+          <section className="rounded-2xl border border-indigo-500/25 bg-[#12131a] p-5 sm:p-6">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <UnoCardIcon className="h-9 w-9" />
+                <div>
+                  <h2 className="font-display text-lg font-bold text-white">
+                    Статистика UNO
+                  </h2>
+                  <p className="text-xs text-slate-400">
+                    Карточные партии на 2–4 игрока · Официальный рейтинг UNO
+                  </p>
+                </div>
+              </div>
+              <div className="rounded-xl border border-indigo-400/30 bg-indigo-500/15 px-3.5 py-2 text-right">
+                <p className="text-[11px] text-slate-300">Рейтинг UNO</p>
+                <p className="font-mono-tabular text-xl font-extrabold text-amber-300">
+                  {uno.unoRating}
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+              <div className="rounded-xl border border-white/8 bg-[#191b24] p-3.5">
+                <p className="text-xs text-slate-400">Игр UNO</p>
+                <p className="font-mono-tabular mt-1 text-xl font-bold text-white">
+                  {uno.gamesPlayed}
+                </p>
+              </div>
+              <div className="rounded-xl border border-white/8 bg-[#191b24] p-3.5">
+                <p className="text-xs text-slate-400">Победы</p>
+                <p className="font-mono-tabular mt-1 text-xl font-bold text-emerald-400">
+                  {uno.wins}
+                </p>
+              </div>
+              <div className="rounded-xl border border-white/8 bg-[#191b24] p-3.5">
+                <p className="text-xs text-slate-400">Поражения</p>
+                <p className="font-mono-tabular mt-1 text-xl font-bold text-rose-400">
+                  {uno.losses}
+                </p>
+              </div>
+              <div className="rounded-xl border border-white/8 bg-[#191b24] p-3.5">
+                <p className="text-xs text-slate-400">Винрейт UNO</p>
+                <p className="font-mono-tabular mt-1 text-xl font-bold text-violet-300">
+                  {uno.winRate}%
+                </p>
+              </div>
+              <div className="rounded-xl border border-white/8 bg-[#191b24] p-3.5">
+                <p className="text-xs text-slate-400">Всего очков</p>
+                <p className="font-mono-tabular mt-1 text-xl font-bold text-amber-300">
+                  {uno.totalPoints}
+                </p>
+              </div>
+              <div className="rounded-xl border border-white/8 bg-[#191b24] p-3.5">
+                <p className="text-xs text-slate-400">Лучшая серия</p>
+                <p className="font-mono-tabular mt-1 text-xl font-bold text-white">
+                  {uno.bestStreak}
+                  {uno.bestResultPoints > 0 && (
+                    <span className="ml-1.5 text-xs font-semibold text-slate-400">
+                      ({uno.bestResultPoints} оч.)
+                    </span>
+                  )}
+                </p>
+              </div>
+            </div>
+          </section>
+        );
+      })()}
 
       {/* Personal Friend Invitation & Referral Stats */}
       <section className="rounded-2xl border border-violet-500/25 bg-gradient-to-br from-[#161829] via-[#12131a] to-[#12131a] p-5 sm:p-6">

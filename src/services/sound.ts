@@ -1,4 +1,16 @@
-type SoundEffect = 'select' | 'move' | 'capture' | 'king' | 'win' | 'lose' | 'draw';
+type SoundEffect =
+  | 'select'
+  | 'move'
+  | 'capture'
+  | 'king'
+  | 'win'
+  | 'lose'
+  | 'draw'
+  | 'uno_card'
+  | 'uno_draw'
+  | 'uno_special'
+  | 'uno_call'
+  | 'uno_penalty';
 
 let audioCtx: AudioContext | null = null;
 let soundEnabled = true;
@@ -103,6 +115,24 @@ export function playGameSound(effect: SoundEffect): void {
       case 'draw':
         playTone(440, 0.12, 'sine', 0.06, 0);
         playTone(440, 0.16, 'sine', 0.06, 0.13);
+        break;
+      case 'uno_card':
+        playTone(520, 0.055, 'triangle', 0.08, 0, 680);
+        break;
+      case 'uno_draw':
+        playTone(310, 0.06, 'sine', 0.06, 0, 460);
+        break;
+      case 'uno_special':
+        playTone(440, 0.08, 'triangle', 0.08, 0);
+        playTone(660, 0.11, 'sine', 0.08, 0.06);
+        break;
+      case 'uno_call':
+        playTone(587.3, 0.09, 'sine', 0.09, 0);
+        playTone(880, 0.16, 'sine', 0.11, 0.08);
+        break;
+      case 'uno_penalty':
+        playTone(260, 0.11, 'sawtooth', 0.06, 0, 170);
+        playTone(190, 0.16, 'sawtooth', 0.06, 0.09, 130);
         break;
     }
   } catch {

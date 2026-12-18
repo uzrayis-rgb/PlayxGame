@@ -4,6 +4,15 @@ import type {
   PlayerColor,
   Position,
 } from './checkersEngine.ts';
+import type {
+  UnoBotDifficulty,
+  UnoBotPersona,
+  UnoCard,
+  UnoColor,
+  UnoDirection,
+  UnoMode,
+  UnoPlayerCount,
+} from './unoEngine.ts';
 
 export type GameModuleId = 'checkers' | 'mafia' | 'hidden_word' | 'uno' | 'chess';
 export type GameModuleStatus = 'playable' | 'coming_soon';
@@ -87,6 +96,7 @@ export interface UserProfile {
   referredByPlayerId: string | null;
   referralStats?: ReferralStats;
   achievements?: AchievementItem[];
+  unoStats?: UnoPlayerStats;
 }
 
 export interface LeaderboardEntry {
@@ -169,6 +179,7 @@ export interface AppNotification {
   data?: {
     requestId?: string;
     roomCode?: string;
+    unoInviteToken?: string;
     fromPlayerId?: string;
     fromDisplayName?: string;
   };
@@ -262,7 +273,36 @@ export type WsClientMessage =
   | { type: 'RESIGN'; roomId: string }
   | { type: 'OFFER_DRAW'; roomId: string }
   | { type: 'RESPOND_DRAW'; roomId: string; accept: boolean }
-  | { type: 'OFFER_REMATCH'; roomId: string };
+  | { type: 'OFFER_REMATCH'; roomId: string }
+  | { type: 'WATCH_SOZ_GAME'; gameId: string }
+  | { type: 'UNWATCH_SOZ_GAME'; gameId?: string }
+  | { type: 'UNO_CREATE_FRIENDS_ROOM'; playerCount: UnoPlayerCount }
+  | { type: 'UNO_JOIN_FRIENDS_ROOM'; roomCode?: string; inviteToken?: string }
+  | { type: 'UNO_START_FRIENDS_GAME'; roomId: string }
+  | { type: 'UNO_CANCEL_ROOM'; roomId: string }
+  | { type: 'UNO_JOIN_MATCHMAKING'; playerCount: UnoPlayerCount }
+  | { type: 'UNO_LEAVE_MATCHMAKING' }
+  | {
+      type: 'UNO_CREATE_BOT_GAME';
+      playerCount: UnoPlayerCount;
+      difficulty: UnoBotDifficulty;
+    }
+  | { type: 'UNO_REJOIN_ROOM'; roomId: string }
+  | { type: 'UNO_LEAVE_ROOM'; roomId: string }
+  | {
+      type: 'UNO_PLAY_CARD';
+      roomId: string;
+      cardId: string;
+      chosenColor?: UnoColor;
+      expectedTurnSeq?: number;
+    }
+  | { type: 'UNO_DRAW_CARD'; roomId: string; expectedTurnSeq?: number }
+  | { type: 'UNO_PASS_TURN'; roomId: string; expectedTurnSeq?: number }
+  | { type: 'UNO_CALL_UNO'; roomId: string }
+  | { type: 'UNO_CATCH_UNO'; roomId: string; targetSeat: number }
+  | { type: 'UNO_RESPOND_WILD4'; roomId: string; challenge: boolean }
+  | { type: 'UNO_OFFER_REMATCH'; roomId: string }
+  | { type: 'UNO_CHALLENGE_FRIEND'; targetPlayerId: string; playerCount: UnoPlayerCount };
 
 export type WsServerMessage =
   | { type: 'PONG'; serverTimeMs: number }
@@ -270,6 +310,11 @@ export type WsServerMessage =
   | { type: 'MATCHMAKING_STATUS'; searching: boolean; queueSize: number }
   | { type: 'ROOM_STATE'; room: OnlineCheckersRoomState }
   | { type: 'ROOM_CANCELLED'; roomId: string }
+  | { type: 'SOZ_GAME_STATE'; room: HiddenWordPublicRoomState | null }
+  | { type: 'UNO_MATCHMAKING_STATUS'; status: UnoMatchmakingStatus }
+  | { type: 'UNO_ROOM_STATE'; room: UnoClientRoomState }
+  | { type: 'UNO_ROOM_CANCELLED'; roomId: string; reason?: string }
+  | { type: 'UNO_STATS_SYNC'; stats: UnoPlayerStats }
   | { type: 'PROFILE_SYNC'; profile: UserProfile; leaderboard: LeaderboardEntry[] }
   | { type: 'NOTIFICATION_PUSH'; notification: AppNotification }
   | { type: 'FRIEND_STATUS_CHANGED'; playerId: string; online: boolean }
@@ -371,6 +416,35 @@ export interface HiddenWordOverviewPlayerStat {
   totalPoints: number;
 }
 
+export interface HiddenWordPublicRoomPlayer {
+  telegramId: number;
+  username: string;
+  displayName: string;
+  seatNumber: number;
+  score: number;
+  roundsWon: number;
+  active: boolean;
+}
+
+export interface HiddenWordPublicRoomState {
+  gameId: string;
+  chatId: number;
+  chatTitle: string;
+  hostTelegramId: number;
+  hostName: string;
+  status: HiddenWordGameStatus;
+  roundNumber: number;
+  describerTelegramId: number | null;
+  describerName: string | null;
+  wordRevealed: boolean;
+  roundStartedAt: string | null;
+  lastFoundWord: string | null;
+  lastWinnerTelegramId: number | null;
+  lastWinnerName: string | null;
+  lastElapsedSec: number | null;
+  players: HiddenWordPublicRoomPlayer[];
+}
+
 export interface HiddenWordOverviewData {
   botUsername: string | null;
   addToGroupUrl: string | null;
@@ -378,6 +452,132 @@ export interface HiddenWordOverviewData {
   totalFinishedGamesCount: number;
   myStats: HiddenWordOverviewPlayerStat | null;
   topPlayers: HiddenWordOverviewPlayerStat[];
+  activeRoom?: HiddenWordPublicRoomState | null;
+  myActorId?: number;
 }
 
+export interface UnoPlayerStats {
+  gamesPlayed: number;
+  wins: number;
+  losses: number;
+  winRate: number;
+  totalPoints: number;
+  unoRating: number;
+  currentStreak: number;
+  bestStreak: number;
+  bestResultPoints: number;
+}
 
+export interface UnoLeaderboardEntry {
+  rank: number;
+  playerId: string;
+  publicId: string;
+  username: string;
+  displayName: string;
+  avatarUrl: string | null;
+  unoRating: number;
+  wins: number;
+  gamesPlayed: number;
+  winRate: number;
+  totalPoints: number;
+  bestStreak: number;
+  online: boolean;
+}
+
+export interface UnoLeaderboardResponse {
+  entries: UnoLeaderboardEntry[];
+  currentUser: UnoLeaderboardEntry | null;
+}
+
+export interface UnoMatchmakingStatus {
+  searching: boolean;
+  playerCount: UnoPlayerCount | null;
+  foundCount: number;
+  targetCount: UnoPlayerCount | null;
+}
+
+export interface UnoClientPlayer {
+  seat: number;
+  playerId: string;
+  publicId: string;
+  username: string;
+  displayName: string;
+  avatarUrl: string | null;
+  isBot: boolean;
+  botPersona: UnoBotPersona | null;
+  connected: boolean;
+  cardCount: number;
+  saidUno: boolean;
+  unoCatchable: boolean;
+}
+
+export interface UnoWild4ChallengeView {
+  playedBySeat: number;
+  playedByName: string;
+  targetSeat: number;
+  targetName: string;
+  previousColor: UnoColor;
+  chosenColor: UnoColor;
+}
+
+export interface UnoMatchResultEntry {
+  seat: number;
+  playerId: string;
+  displayName: string;
+  isBot: boolean;
+  placement: number;
+  remainingCards: number;
+  remainingPoints: number;
+  pointsEarned: number;
+  ratingDelta: number;
+}
+
+export interface UnoClientRoomState {
+  roomId: string;
+  roomCode: string;
+  inviteToken: string;
+  inviteUrl: string;
+  mode: UnoMode;
+  targetPlayerCount: UnoPlayerCount;
+  difficulty: UnoBotDifficulty | null;
+  creatorPlayerId: string;
+  status: 'waiting' | 'playing' | 'finished' | 'cancelled';
+  players: UnoClientPlayer[];
+  mySeat: number | null;
+  myHand: UnoCard[];
+  topCard: UnoCard | null;
+  activeColor: UnoColor;
+  direction: UnoDirection;
+  currentTurnSeat: number;
+  drawPileCount: number;
+  discardPileCount: number;
+  drawnPlayableCardId: string | null;
+  wild4Challenge: UnoWild4ChallengeView | null;
+  thinkingSeat: number | null;
+  lastActionText: string;
+  lastActionType:
+    | 'start'
+    | 'play'
+    | 'draw'
+    | 'pass'
+    | 'skip'
+    | 'reverse'
+    | 'draw2'
+    | 'wild'
+    | 'wild4'
+    | 'challenge'
+    | 'uno'
+    | 'penalty'
+    | 'finish';
+  turnSeq: number;
+  turnStartedAt: number | null;
+  turnDurationMs: number;
+  matchStartedAt: number | null;
+  durationSec: number;
+  winnerSeat: number | null;
+  winnerPlayerId: string | null;
+  winnerName: string | null;
+  results: UnoMatchResultEntry[];
+  rematchVotes: string[];
+  serverTimeMs: number;
+}

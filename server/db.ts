@@ -12,6 +12,7 @@ import type {
   HiddenWordGameStatus,
   HiddenWordOverviewData,
   HiddenWordOverviewPlayerStat,
+  HiddenWordPublicRoomState,
   LeaderboardCategory,
   LeaderboardEntry,
   LeaderboardResponse,
@@ -27,9 +28,14 @@ import type {
   ReferralLeaderEntry,
   ReferralPrizesConfig,
   ReferralStats,
+  UnoLeaderboardEntry,
+  UnoLeaderboardResponse,
+  UnoMatchResultEntry,
+  UnoPlayerStats,
   UserProfile,
 } from '../src/shared/types.ts';
 import type { MoveHistoryEntry, PlayerColor } from '../src/shared/checkersEngine.ts';
+import type { UnoBotDifficulty, UnoMode, UnoPlayerCount } from '../src/shared/unoEngine.ts';
 
 let pool: Pool | null = null;
 let schemaInitialized = false;
@@ -433,10 +439,15 @@ export async function initDatabase(): Promise<void> {
         used_words_json TEXT NOT NULL DEFAULT '[]',
         lobby_message_id BIGINT,
         round_message_id BIGINT,
+        round_started_at TEXT,
         round_ends_at TEXT,
         describe_deadline_at TEXT,
         paused_remaining_ms INTEGER,
         paused_describe_remaining_ms INTEGER,
+        last_found_word TEXT,
+        last_winner_telegram_id BIGINT,
+        last_winner_name TEXT,
+        last_elapsed_sec INTEGER,
         winner_telegram_id BIGINT,
         started_at TEXT,
         finished_at TEXT,
@@ -472,6 +483,57 @@ export async function initDatabase(): Promise<void> {
 
       CREATE INDEX IF NOT EXISTS idx_playx_soz_games_chat ON playx_soz_games (chat_id, created_at DESC);
       CREATE UNIQUE INDEX IF NOT EXISTS idx_playx_soz_active_chat ON playx_soz_games (chat_id) WHERE status NOT IN ('finished', 'cancelled');
+
+      CREATE TABLE IF NOT EXISTS playx_uno_stats (
+        player_id TEXT PRIMARY KEY,
+        games_played INTEGER NOT NULL DEFAULT 0,
+        wins INTEGER NOT NULL DEFAULT 0,
+        losses INTEGER NOT NULL DEFAULT 0,
+        total_points INTEGER NOT NULL DEFAULT 0,
+        uno_rating INTEGER NOT NULL DEFAULT 1200,
+        current_streak INTEGER NOT NULL DEFAULT 0,
+        best_streak INTEGER NOT NULL DEFAULT 0,
+        best_result_points INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS playx_uno_matches (
+        match_id TEXT PRIMARY KEY,
+        room_id TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        target_player_count INTEGER NOT NULL,
+        difficulty TEXT,
+        winner_player_id TEXT,
+        winner_name TEXT,
+        duration_sec INTEGER NOT NULL,
+        results_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS playx_uno_tables (
+        table_id TEXT PRIMARY KEY,
+        room_code TEXT UNIQUE NOT NULL,
+        invite_token TEXT UNIQUE NOT NULL,
+        mode TEXT NOT NULL,
+        target_player_count INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'waiting',
+        host_player_id TEXT NOT NULL,
+        joined_player_ids_json TEXT NOT NULL DEFAULT '[]',
+        expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS playx_pending_uno_invites (
+        telegram_id BIGINT PRIMARY KEY,
+        table_id TEXT NOT NULL,
+        invite_token TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_playx_uno_stats_rating ON playx_uno_stats (uno_rating DESC, wins DESC, total_points DESC);
+      CREATE INDEX IF NOT EXISTS idx_playx_uno_matches_created ON playx_uno_matches (created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_playx_uno_tables_token ON playx_uno_tables (invite_token);
     `);
 
     // Safe additive column migrations for pre-existing tables
@@ -485,6 +547,11 @@ export async function initDatabase(): Promise<void> {
       ALTER TABLE playx_users ADD COLUMN IF NOT EXISTS welcome_shown_at TEXT;
       ALTER TABLE playx_users ADD COLUMN IF NOT EXISTS referred_by_player_id TEXT;
       ALTER TABLE playx_soz_games ADD COLUMN IF NOT EXISTS word_revealed INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE playx_soz_games ADD COLUMN IF NOT EXISTS round_started_at TEXT;
+      ALTER TABLE playx_soz_games ADD COLUMN IF NOT EXISTS last_found_word TEXT;
+      ALTER TABLE playx_soz_games ADD COLUMN IF NOT EXISTS last_winner_telegram_id BIGINT;
+      ALTER TABLE playx_soz_games ADD COLUMN IF NOT EXISTS last_winner_name TEXT;
+      ALTER TABLE playx_soz_games ADD COLUMN IF NOT EXISTS last_elapsed_sec INTEGER;
     `);
 
     // Ensure subscription_settings row exists without ever hardcoding or overwriting channels
@@ -507,6 +574,12 @@ export async function initDatabase(): Promise<void> {
     // Any in-memory game tables from a prior process lifecycle are no longer active in RAM
     await db.query(
       `UPDATE playx_game_tables
+       SET status = 'expired', updated_at = $1
+       WHERE status IN ('waiting', 'playing')`,
+      [seedNow],
+    );
+    await db.query(
+      `UPDATE playx_uno_tables
        SET status = 'expired', updated_at = $1
        WHERE status IN ('waiting', 'playing')`,
       [seedNow],
@@ -876,10 +949,11 @@ async function rowToUserProfile(
   const winRate =
     row.total_games > 0 ? Math.round((row.wins / row.total_games) * 100) : 0;
   const telegramId = parseTelegramId(row.telegram_id);
-  const [globalRank, friendIds, referralStats] = await Promise.all([
+  const [globalRank, friendIds, referralStats, unoStats] = await Promise.all([
     getUserGlobalRank(row.player_id),
     getFriendIds(row.player_id),
     getReferralStats(row.player_id),
+    getUnoStatsForPlayer(row.player_id),
   ]);
   const verified =
     typeof isTelegramVerified === 'boolean'
@@ -917,6 +991,7 @@ async function rowToUserProfile(
     referredByPlayerId: row.referred_by_player_id ?? null,
     referralStats,
     achievements: computeUserAchievements(row, friendIds.length),
+    unoStats,
   };
 }
 
@@ -3919,10 +3994,15 @@ export interface SozGameRecord {
   usedWords: string[];
   lobbyMessageId: number | null;
   roundMessageId: number | null;
+  roundStartedAt: string | null;
   roundEndsAt: string | null;
   describeDeadlineAt: string | null;
   pausedRemainingMs: number | null;
   pausedDescribeRemainingMs: number | null;
+  lastFoundWord: string | null;
+  lastWinnerTelegramId: number | null;
+  lastWinnerName: string | null;
+  lastElapsedSec: number | null;
   winnerTelegramId: number | null;
   startedAt: string | null;
   finishedAt: string | null;
@@ -3959,10 +4039,15 @@ function rowToSozGameRecord(row: {
   used_words_json: string;
   lobby_message_id: string | number | null;
   round_message_id: string | number | null;
+  round_started_at?: string | null;
   round_ends_at: string | null;
   describe_deadline_at: string | null;
   paused_remaining_ms: number | null;
   paused_describe_remaining_ms: number | null;
+  last_found_word?: string | null;
+  last_winner_telegram_id?: string | number | null;
+  last_winner_name?: string | null;
+  last_elapsed_sec?: number | null;
   winner_telegram_id: string | number | null;
   started_at: string | null;
   finished_at: string | null;
@@ -3998,6 +4083,7 @@ function rowToSozGameRecord(row: {
     usedWords,
     lobbyMessageId: parseNullableInt(row.lobby_message_id),
     roundMessageId: parseNullableInt(row.round_message_id),
+    roundStartedAt: row.round_started_at ?? null,
     roundEndsAt: row.round_ends_at ?? null,
     describeDeadlineAt: row.describe_deadline_at ?? null,
     pausedRemainingMs:
@@ -4008,6 +4094,17 @@ function rowToSozGameRecord(row: {
       row.paused_describe_remaining_ms !== null &&
       row.paused_describe_remaining_ms !== undefined
         ? Number(row.paused_describe_remaining_ms)
+        : null,
+    lastFoundWord: row.last_found_word ?? null,
+    lastWinnerTelegramId:
+      row.last_winner_telegram_id !== null &&
+      row.last_winner_telegram_id !== undefined
+        ? parseSignedChatId(row.last_winner_telegram_id)
+        : null,
+    lastWinnerName: row.last_winner_name ?? null,
+    lastElapsedSec:
+      row.last_elapsed_sec !== null && row.last_elapsed_sec !== undefined
+        ? Number(row.last_elapsed_sec)
         : null,
     winnerTelegramId:
       row.winner_telegram_id !== null && row.winner_telegram_id !== undefined
@@ -4382,19 +4479,25 @@ export async function startSozGameRound(params: {
            describer_spoke = 0,
            word_revealed = 0,
            used_words_json = $4,
-           round_ends_at = $5,
-           describe_deadline_at = $6,
+           round_started_at = $5,
+           round_ends_at = $6,
+           describe_deadline_at = $7,
            paused_remaining_ms = NULL,
            paused_describe_remaining_ms = NULL,
-           started_at = $7,
-           updated_at = $8
-       WHERE game_id = $9
+           last_found_word = NULL,
+           last_winner_telegram_id = NULL,
+           last_winner_name = NULL,
+           last_elapsed_sec = NULL,
+           started_at = $8,
+           updated_at = $9
+       WHERE game_id = $10
        RETURNING *`,
       [
         params.describerTelegramId,
         params.secretWord,
         params.secretCategory,
         JSON.stringify(usedWords),
+        now,
         params.roundEndsAt,
         params.describeDeadlineAt,
         now,
@@ -4432,6 +4535,10 @@ export async function advanceSozNextRound(params: {
   nextSecretCategory: string;
   roundEndsAt: string;
   describeDeadlineAt: string;
+  lastFoundWord?: string | null;
+  lastWinnerTelegramId?: number | null;
+  lastWinnerName?: string | null;
+  lastElapsedSec?: number | null;
 }): Promise<{
   advanced: boolean;
   game: SozGameRecord | null;
@@ -4484,12 +4591,17 @@ export async function advanceSozNextRound(params: {
            describer_spoke = 0,
            word_revealed = 0,
            used_words_json = $5,
-           round_ends_at = $6,
-           describe_deadline_at = $7,
+           round_started_at = $6,
+           round_ends_at = $7,
+           describe_deadline_at = $8,
            paused_remaining_ms = NULL,
            paused_describe_remaining_ms = NULL,
-           updated_at = $8
-       WHERE game_id = $9
+           last_found_word = $9,
+           last_winner_telegram_id = $10,
+           last_winner_name = $11,
+           last_elapsed_sec = $12,
+           updated_at = $13
+       WHERE game_id = $14
        RETURNING *`,
       [
         nextRound,
@@ -4497,8 +4609,13 @@ export async function advanceSozNextRound(params: {
         params.nextSecretWord,
         params.nextSecretCategory,
         JSON.stringify(usedWords),
+        now,
         params.roundEndsAt,
         params.describeDeadlineAt,
+        params.lastFoundWord ?? null,
+        params.lastWinnerTelegramId ?? null,
+        params.lastWinnerName ?? null,
+        params.lastElapsedSec ?? null,
         now,
         params.gameId,
       ],
@@ -4559,6 +4676,130 @@ export async function markSozWordRevealed(
     [new Date().toISOString(), gameId, roundNumber],
   );
   return Boolean(rows[0]);
+}
+
+export async function rerollSozSecretWord(params: {
+  gameId: string;
+  expectedRoundNumber: number;
+  callerTelegramId: number;
+  nextSecretWord: string;
+  nextSecretCategory: string;
+  markRevealed: boolean;
+  roundEndsAt: string;
+  describeDeadlineAt: string;
+}): Promise<{
+  ok: boolean;
+  reason?: 'not_found' | 'not_active' | 'not_your_turn' | 'stale_round';
+  game: SozGameRecord | null;
+}> {
+  return withTransaction(async (client) => {
+    const gameRes = await client.query<any>(
+      `SELECT * FROM playx_soz_games WHERE game_id = $1 FOR UPDATE`,
+      [params.gameId],
+    );
+    if (!gameRes.rows[0]) {
+      return { ok: false, reason: 'not_found', game: null };
+    }
+    const existing = rowToSozGameRecord(gameRes.rows[0]);
+    if (existing.status !== 'active') {
+      return { ok: false, reason: 'not_active', game: existing };
+    }
+    if (existing.describerTelegramId !== params.callerTelegramId) {
+      return { ok: false, reason: 'not_your_turn', game: existing };
+    }
+    if (existing.roundNumber !== params.expectedRoundNumber) {
+      return { ok: false, reason: 'stale_round', game: existing };
+    }
+
+    const usedWords = [...existing.usedWords, params.nextSecretWord];
+    const now = new Date().toISOString();
+    const { rows } = await client.query<any>(
+      `UPDATE playx_soz_games
+       SET secret_word = $1,
+           secret_category = $2,
+           word_revealed = $3,
+           describer_spoke = 0,
+           used_words_json = $4,
+           round_started_at = $5,
+           round_ends_at = $6,
+           describe_deadline_at = $7,
+           updated_at = $8
+       WHERE game_id = $9
+       RETURNING *`,
+      [
+        params.nextSecretWord,
+        params.nextSecretCategory,
+        params.markRevealed ? 1 : 0,
+        JSON.stringify(usedWords),
+        now,
+        params.roundEndsAt,
+        params.describeDeadlineAt,
+        now,
+        params.gameId,
+      ],
+    );
+    return { ok: true, game: rows[0] ? rowToSozGameRecord(rows[0]) : null };
+  });
+}
+
+export function buildSozPublicSnapshot(
+  game: SozGameRecord,
+  players: SozPlayerRecord[],
+): HiddenWordPublicRoomState {
+  const describer = players.find((p) => p.telegramId === game.describerTelegramId);
+  return {
+    gameId: game.gameId,
+    chatId: game.chatId,
+    chatTitle: game.chatTitle,
+    hostTelegramId: game.hostTelegramId,
+    hostName: game.hostName,
+    status: game.status,
+    roundNumber: game.roundNumber,
+    describerTelegramId: game.describerTelegramId,
+    describerName: describer?.displayName ?? null,
+    wordRevealed: game.wordRevealed,
+    roundStartedAt: game.roundStartedAt,
+    lastFoundWord: game.lastFoundWord,
+    lastWinnerTelegramId: game.lastWinnerTelegramId,
+    lastWinnerName: game.lastWinnerName,
+    lastElapsedSec: game.lastElapsedSec,
+    players: players.map((p) => ({
+      telegramId: p.telegramId,
+      username: p.username,
+      displayName: p.displayName,
+      seatNumber: p.seatNumber,
+      score: p.score,
+      roundsWon: p.roundsWon,
+      active: p.active,
+    })),
+  };
+}
+
+export async function getSozPublicRoomSnapshotById(
+  gameId: string,
+): Promise<HiddenWordPublicRoomState | null> {
+  const game = await getSozGameById(gameId);
+  if (!game) return null;
+  const players = await getSozPlayers(gameId);
+  return buildSozPublicSnapshot(game, players);
+}
+
+export async function getActiveSozPublicRoomForActor(
+  actorTelegramId: number,
+): Promise<HiddenWordPublicRoomState | null> {
+  const { rows } = await getPool().query<{ game_id: string }>(
+    `SELECT g.game_id
+     FROM playx_soz_games g
+     JOIN playx_soz_players p ON p.game_id = g.game_id
+     WHERE p.telegram_id = $1
+       AND p.active = 1
+       AND g.status NOT IN ('finished', 'cancelled')
+     ORDER BY g.updated_at DESC
+     LIMIT 1`,
+    [actorTelegramId],
+  );
+  if (!rows[0]) return null;
+  return getSozPublicRoomSnapshotById(rows[0].game_id);
 }
 
 export async function pauseSozGame(params: {
@@ -4762,5 +5003,515 @@ export async function getSozOverviewData(
     topPlayers: topRes.rows.map(mapStat),
   };
 }
+
+// =====================================================================
+// UNO MULTIPLAYER TABLES, INVITES, STATS & RANKINGS
+// =====================================================================
+
+export interface UnoTableDbRecord {
+  tableId: string;
+  roomCode: string;
+  inviteToken: string;
+  mode: UnoMode;
+  targetPlayerCount: UnoPlayerCount;
+  status: 'waiting' | 'playing' | 'finished' | 'cancelled' | 'expired';
+  hostPlayerId: string;
+  joinedPlayerIds: string[];
+  expiresAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export function normalizeUnoInviteToken(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  const match = /^(uno_[a-zA-Z0-9_-]{6,58})$/i.exec(trimmed);
+  return match ? match[1] : null;
+}
+
+export async function createUnoTableRecord(input: {
+  tableId: string;
+  roomCode: string;
+  inviteToken: string;
+  mode: UnoMode;
+  targetPlayerCount: UnoPlayerCount;
+  status: 'waiting' | 'playing';
+  hostPlayerId: string;
+  joinedPlayerIds: string[];
+  expiresAt: string;
+}): Promise<void> {
+  const now = new Date().toISOString();
+  await getPool().query(
+    `INSERT INTO playx_uno_tables (
+      table_id, room_code, invite_token, mode, target_player_count,
+      status, host_player_id, joined_player_ids_json, expires_at, created_at, updated_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+    ON CONFLICT (table_id) DO UPDATE SET
+      status = EXCLUDED.status,
+      joined_player_ids_json = EXCLUDED.joined_player_ids_json,
+      expires_at = EXCLUDED.expires_at,
+      updated_at = EXCLUDED.updated_at`,
+    [
+      input.tableId,
+      input.roomCode,
+      input.inviteToken,
+      input.mode,
+      input.targetPlayerCount,
+      input.status,
+      input.hostPlayerId,
+      JSON.stringify(input.joinedPlayerIds),
+      input.expiresAt,
+      now,
+      now,
+    ],
+  );
+}
+
+export async function updateUnoTableStatus(input: {
+  tableId: string;
+  status: 'waiting' | 'playing' | 'finished' | 'cancelled' | 'expired';
+  joinedPlayerIds?: string[];
+}): Promise<void> {
+  const now = new Date().toISOString();
+  if (input.joinedPlayerIds !== undefined) {
+    await getPool().query(
+      `UPDATE playx_uno_tables
+       SET status = $1, joined_player_ids_json = $2, updated_at = $3
+       WHERE table_id = $4`,
+      [input.status, JSON.stringify(input.joinedPlayerIds), now, input.tableId],
+    );
+  } else {
+    await getPool().query(
+      `UPDATE playx_uno_tables
+       SET status = $1, updated_at = $2
+       WHERE table_id = $3`,
+      [input.status, now, input.tableId],
+    );
+  }
+}
+
+function rowToUnoTableRecord(row: {
+  table_id: string;
+  room_code: string;
+  invite_token: string;
+  mode: string;
+  target_player_count: number;
+  status: string;
+  host_player_id: string;
+  joined_player_ids_json: string;
+  expires_at: string;
+  created_at: string;
+  updated_at: string;
+}): UnoTableDbRecord {
+  let joinedPlayerIds: string[] = [];
+  try {
+    const parsed = JSON.parse(row.joined_player_ids_json);
+    if (Array.isArray(parsed)) {
+      joinedPlayerIds = parsed.filter((x): x is string => typeof x === 'string');
+    }
+  } catch {
+    joinedPlayerIds = [];
+  }
+  const status =
+    row.status === 'waiting' ||
+    row.status === 'playing' ||
+    row.status === 'finished' ||
+    row.status === 'cancelled' ||
+    row.status === 'expired'
+      ? row.status
+      : 'expired';
+  const targetCount =
+    row.target_player_count === 3 || row.target_player_count === 4
+      ? row.target_player_count
+      : 2;
+  const mode: UnoMode =
+    row.mode === 'friends' || row.mode === 'random' ? row.mode : 'bots';
+  return {
+    tableId: row.table_id,
+    roomCode: row.room_code,
+    inviteToken: row.invite_token,
+    mode,
+    targetPlayerCount: targetCount,
+    status,
+    hostPlayerId: row.host_player_id,
+    joinedPlayerIds,
+    expiresAt: row.expires_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export async function getUnoTableByInviteToken(
+  rawToken: string,
+): Promise<UnoTableDbRecord | null> {
+  const token = normalizeUnoInviteToken(rawToken);
+  if (!token) return null;
+  const { rows } = await getPool().query<any>(
+    `SELECT * FROM playx_uno_tables WHERE LOWER(invite_token) = LOWER($1) LIMIT 1`,
+    [token],
+  );
+  return rows[0] ? rowToUnoTableRecord(rows[0]) : null;
+}
+
+export async function getUnoTableByRoomCode(
+  rawCode: string,
+): Promise<UnoTableDbRecord | null> {
+  const clean = rawCode.trim().toUpperCase();
+  if (!clean) return null;
+  const { rows } = await getPool().query<any>(
+    `SELECT * FROM playx_uno_tables WHERE UPPER(room_code) = $1 ORDER BY created_at DESC LIMIT 1`,
+    [clean],
+  );
+  return rows[0] ? rowToUnoTableRecord(rows[0]) : null;
+}
+
+export async function recordPendingTelegramUnoInvite(params: {
+  telegramId: number;
+  tableId: string;
+  inviteToken: string;
+}): Promise<void> {
+  if (!Number.isSafeInteger(params.telegramId) || params.telegramId <= 0) return;
+  const now = new Date().toISOString();
+  await getPool().query(
+    `INSERT INTO playx_pending_uno_invites (telegram_id, table_id, invite_token, created_at)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (telegram_id) DO UPDATE SET
+       table_id = EXCLUDED.table_id,
+       invite_token = EXCLUDED.invite_token,
+       created_at = EXCLUDED.created_at`,
+    [params.telegramId, params.tableId, params.inviteToken, now],
+  );
+}
+
+export async function consumePendingTelegramUnoInvite(
+  telegramId: number | null,
+): Promise<{ tableId: string; inviteToken: string } | null> {
+  if (!telegramId || !Number.isSafeInteger(telegramId) || telegramId <= 0) {
+    return null;
+  }
+  const { rows } = await getPool().query<{
+    table_id: string;
+    invite_token: string;
+    created_at: string;
+  }>(
+    `DELETE FROM playx_pending_uno_invites
+     WHERE telegram_id = $1
+     RETURNING table_id, invite_token, created_at`,
+    [telegramId],
+  );
+  const row = rows[0];
+  if (!row) return null;
+  const ageMs = Date.now() - Date.parse(row.created_at);
+  if (Number.isFinite(ageMs) && ageMs > 15 * 60 * 1000) {
+    return null;
+  }
+  return { tableId: row.table_id, inviteToken: row.invite_token };
+}
+
+export function defaultUnoPlayerStats(): UnoPlayerStats {
+  return {
+    gamesPlayed: 0,
+    wins: 0,
+    losses: 0,
+    winRate: 0,
+    totalPoints: 0,
+    unoRating: 1200,
+    currentStreak: 0,
+    bestStreak: 0,
+    bestResultPoints: 0,
+  };
+}
+
+export async function getUnoStatsForPlayer(
+  playerId: string,
+): Promise<UnoPlayerStats> {
+  if (!playerId || playerId.startsWith('bot_')) {
+    return defaultUnoPlayerStats();
+  }
+  const { rows } = await getPool().query<{
+    games_played: number;
+    wins: number;
+    losses: number;
+    total_points: number;
+    uno_rating: number;
+    current_streak: number;
+    best_streak: number;
+    best_result_points: number;
+  }>(`SELECT * FROM playx_uno_stats WHERE player_id = $1 LIMIT 1`, [playerId]);
+  const row = rows[0];
+  if (!row) return defaultUnoPlayerStats();
+  const gamesPlayed = Number(row.games_played ?? 0);
+  const wins = Number(row.wins ?? 0);
+  return {
+    gamesPlayed,
+    wins,
+    losses: Number(row.losses ?? 0),
+    winRate: gamesPlayed > 0 ? Math.round((wins / gamesPlayed) * 100) : 0,
+    totalPoints: Number(row.total_points ?? 0),
+    unoRating: Number(row.uno_rating ?? 1200),
+    currentStreak: Number(row.current_streak ?? 0),
+    bestStreak: Number(row.best_streak ?? 0),
+    bestResultPoints: Number(row.best_result_points ?? 0),
+  };
+}
+
+export async function recordUnoMatchResult(params: {
+  matchId: string;
+  roomId: string;
+  mode: UnoMode;
+  targetPlayerCount: UnoPlayerCount;
+  difficulty: UnoBotDifficulty | null;
+  winnerPlayerId: string | null;
+  winnerName: string | null;
+  durationSec: number;
+  results: UnoMatchResultEntry[];
+}): Promise<UnoMatchResultEntry[]> {
+  const now = new Date().toISOString();
+
+  return withTransaction(async (client) => {
+    const existing = await client.query<{ results_json: string }>(
+      `SELECT results_json FROM playx_uno_matches WHERE match_id = $1 LIMIT 1`,
+      [params.matchId],
+    );
+    if (existing.rows[0]) {
+      try {
+        return JSON.parse(existing.rows[0].results_json) as UnoMatchResultEntry[];
+      } catch {
+        return params.results;
+      }
+    }
+
+    const updatedResults: UnoMatchResultEntry[] = [];
+
+    // Only persist statistics for human players (bots are strictly excluded)
+    for (const entry of params.results) {
+      if (entry.isBot || entry.playerId.startsWith('bot_')) {
+        updatedResults.push({ ...entry, ratingDelta: 0 });
+        continue;
+      }
+
+      const userCheck = await client.query<{ is_bot: number }>(
+        `SELECT is_bot FROM playx_users WHERE player_id = $1 LIMIT 1`,
+        [entry.playerId],
+      );
+      if (!userCheck.rows[0] || Number(userCheck.rows[0].is_bot) === 1) {
+        updatedResults.push({ ...entry, ratingDelta: 0 });
+        continue;
+      }
+
+      const curRes = await client.query<{
+        games_played: number;
+        wins: number;
+        losses: number;
+        total_points: number;
+        uno_rating: number;
+        current_streak: number;
+        best_streak: number;
+        best_result_points: number;
+      }>(
+        `SELECT * FROM playx_uno_stats WHERE player_id = $1 FOR UPDATE`,
+        [entry.playerId],
+      );
+      const prev = curRes.rows[0];
+      const won = entry.placement === 1;
+      const prevRating = Number(prev?.uno_rating ?? 1200);
+
+      let ratingDelta = 0;
+      if (params.mode === 'random') {
+        ratingDelta = won
+          ? 24 + (params.targetPlayerCount - 2) * 6
+          : entry.placement === 2 && params.targetPlayerCount >= 3
+            ? 2
+            : -14;
+      } else if (params.mode === 'friends') {
+        ratingDelta = won ? 16 : -6;
+      } else {
+        // Bots mode
+        ratingDelta = won
+          ? params.difficulty === 'hard'
+            ? 12
+            : params.difficulty === 'medium'
+              ? 8
+              : 5
+          : -4;
+      }
+      const nextRating = Math.max(400, prevRating + ratingDelta);
+      const appliedDelta = nextRating - prevRating;
+
+      const nextGames = Number(prev?.games_played ?? 0) + 1;
+      const nextWins = Number(prev?.wins ?? 0) + (won ? 1 : 0);
+      const nextLosses = Number(prev?.losses ?? 0) + (won ? 0 : 1);
+      const nextTotalPoints =
+        Number(prev?.total_points ?? 0) + Math.max(0, entry.pointsEarned);
+      const nextStreak = won ? Number(prev?.current_streak ?? 0) + 1 : 0;
+      const nextBestStreak = Math.max(Number(prev?.best_streak ?? 0), nextStreak);
+      const nextBestResult = Math.max(
+        Number(prev?.best_result_points ?? 0),
+        entry.pointsEarned,
+      );
+
+      await client.query(
+        `INSERT INTO playx_uno_stats (
+          player_id, games_played, wins, losses, total_points, uno_rating,
+          current_streak, best_streak, best_result_points, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        ON CONFLICT (player_id) DO UPDATE SET
+          games_played = EXCLUDED.games_played,
+          wins = EXCLUDED.wins,
+          losses = EXCLUDED.losses,
+          total_points = EXCLUDED.total_points,
+          uno_rating = EXCLUDED.uno_rating,
+          current_streak = EXCLUDED.current_streak,
+          best_streak = EXCLUDED.best_streak,
+          best_result_points = EXCLUDED.best_result_points,
+          updated_at = EXCLUDED.updated_at`,
+        [
+          entry.playerId,
+          nextGames,
+          nextWins,
+          nextLosses,
+          nextTotalPoints,
+          nextRating,
+          nextStreak,
+          nextBestStreak,
+          nextBestResult,
+          now,
+        ],
+      );
+
+      updatedResults.push({ ...entry, ratingDelta: appliedDelta });
+    }
+
+    await client.query(
+      `INSERT INTO playx_uno_matches (
+        match_id, room_id, mode, target_player_count, difficulty,
+        winner_player_id, winner_name, duration_sec, results_json, created_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+      [
+        params.matchId,
+        params.roomId,
+        params.mode,
+        params.targetPlayerCount,
+        params.difficulty,
+        params.winnerPlayerId,
+        params.winnerName,
+        Math.max(1, Math.round(params.durationSec)),
+        JSON.stringify(updatedResults),
+        now,
+      ],
+    );
+
+    return updatedResults;
+  });
+}
+
+export async function getUnoLeaderboard(
+  currentPlayerId: string,
+  isOnline: (playerId: string) => boolean = () => false,
+  limit = 100,
+): Promise<UnoLeaderboardResponse> {
+  const safeLimit = Math.max(1, Math.min(200, Math.trunc(limit)));
+  const { rows } = await getPool().query<{
+    player_id: string;
+    public_id: string;
+    username: string;
+    display_name: string;
+    avatar_url: string | null;
+    uno_rating: number;
+    wins: number;
+    games_played: number;
+    total_points: number;
+    best_streak: number;
+  }>(
+    `SELECT
+       u.player_id, u.public_id, u.username, u.display_name, u.avatar_url,
+       COALESCE(s.uno_rating, 1200) AS uno_rating,
+       COALESCE(s.wins, 0) AS wins,
+       COALESCE(s.games_played, 0) AS games_played,
+       COALESCE(s.total_points, 0) AS total_points,
+       COALESCE(s.best_streak, 0) AS best_streak
+     FROM playx_uno_stats s
+     JOIN playx_users u ON u.player_id = s.player_id
+     WHERE u.is_bot = 0
+       AND u.player_id NOT LIKE 'bot\\_%' ESCAPE '\\'
+       AND u.player_id NOT LIKE 'test\\_%' ESCAPE '\\'
+       AND u.player_id NOT LIKE 'e2e\\_%' ESCAPE '\\'
+       AND u.player_id NOT LIKE 'stress\\_%' ESCAPE '\\'
+       AND u.player_id NOT LIKE 'dbg\\_%' ESCAPE '\\'
+       AND (u.is_telegram_verified = 1 OR u.player_id LIKE 'tg\\_%' ESCAPE '\\')
+     ORDER BY s.uno_rating DESC, s.wins DESC, s.total_points DESC, u.created_at ASC
+     LIMIT $1`,
+    [safeLimit],
+  );
+
+  const mapRow = (r: (typeof rows)[number], rank: number): UnoLeaderboardEntry => {
+    const gamesPlayed = Number(r.games_played ?? 0);
+    const wins = Number(r.wins ?? 0);
+    return {
+      rank,
+      playerId: r.player_id,
+      publicId: r.public_id,
+      username: r.username,
+      displayName: r.display_name,
+      avatarUrl: r.avatar_url,
+      unoRating: Number(r.uno_rating ?? 1200),
+      wins,
+      gamesPlayed,
+      winRate: gamesPlayed > 0 ? Math.round((wins / gamesPlayed) * 100) : 0,
+      totalPoints: Number(r.total_points ?? 0),
+      bestStreak: Number(r.best_streak ?? 0),
+      online: isOnline(r.player_id),
+    };
+  };
+
+  const entries = rows.map((r, i) => mapRow(r, i + 1));
+  let currentUser =
+    entries.find((e) => e.playerId === currentPlayerId) ?? null;
+
+  if (!currentUser && currentPlayerId && !currentPlayerId.startsWith('bot_')) {
+    const [meUserRes, meStats] = await Promise.all([
+      getPool().query<UserRow>(
+        `SELECT * FROM playx_users WHERE player_id = $1 AND is_bot = 0 LIMIT 1`,
+        [currentPlayerId],
+      ),
+      getUnoStatsForPlayer(currentPlayerId),
+    ]);
+    const me = meUserRes.rows[0];
+    if (me && isVerifiedHumanRow(me) && meStats.gamesPlayed > 0) {
+      const aheadRes = await getPool().query<{ cnt: string | number }>(
+        `SELECT COUNT(*) AS cnt
+         FROM playx_uno_stats s
+         JOIN playx_users u ON u.player_id = s.player_id
+         WHERE u.is_bot = 0
+           AND u.player_id NOT LIKE 'bot\\_%' ESCAPE '\\'
+           AND (u.is_telegram_verified = 1 OR u.player_id LIKE 'tg\\_%' ESCAPE '\\')
+           AND (
+             s.uno_rating > $1
+             OR (s.uno_rating = $1 AND s.wins > $2)
+             OR (s.uno_rating = $1 AND s.wins = $2 AND s.total_points > $3)
+           )`,
+        [meStats.unoRating, meStats.wins, meStats.totalPoints],
+      );
+      currentUser = {
+        rank: Number(aheadRes.rows[0]?.cnt ?? 0) + 1,
+        playerId: me.player_id,
+        publicId: me.public_id,
+        username: me.username,
+        displayName: me.display_name,
+        avatarUrl: me.avatar_url,
+        unoRating: meStats.unoRating,
+        wins: meStats.wins,
+        gamesPlayed: meStats.gamesPlayed,
+        winRate: meStats.winRate,
+        totalPoints: meStats.totalPoints,
+        bestStreak: meStats.bestStreak,
+        online: isOnline(me.player_id),
+      };
+    }
+  }
+
+  return { entries, currentUser };
+}
+
 
 

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import {
   advanceSozNextRound,
+  buildSozPublicSnapshot,
   createSozRegistrationLobby,
   finishSozGameAndRecordStats,
   getActiveSozGameByChatId,
@@ -15,6 +16,7 @@ import {
   markSozDescriberSpoke,
   markSozWordRevealed,
   pauseSozGame,
+  rerollSozSecretWord,
   resumeSozGame,
   setSozLobbyMessageId,
   setSozRoundMessageId,
@@ -22,6 +24,7 @@ import {
   type SozGameRecord,
   type SozPlayerRecord,
 } from './db.ts';
+import type { HiddenWordPublicRoomState } from '../src/shared/types.ts';
 import {
   doesDescriberCheatWithSecretWord,
   doesMessageGuessSecretWord,
@@ -57,11 +60,27 @@ const defaultTransport: TelegramBotTransport = {
 };
 
 let activeTransport: TelegramBotTransport = defaultTransport;
+let stateChangeListener: ((gameId: string) => void) | null = null;
 
 export function setSozBotTransportForTesting(
   transport: TelegramBotTransport | null,
 ): void {
   activeTransport = transport ?? defaultTransport;
+}
+
+export function setSozStateChangeListener(
+  listener: ((gameId: string) => void) | null,
+): void {
+  stateChangeListener = listener;
+}
+
+function notifySozStateChanged(gameId: string): void {
+  if (!stateChangeListener) return;
+  try {
+    stateChangeListener(gameId);
+  } catch (err) {
+    console.error('Soz state change listener error:', err);
+  }
 }
 
 const chatLocks = new Map<number, Promise<void>>();
@@ -381,6 +400,14 @@ function formatScoreboardLines(players: SozPlayerRecord[]): string {
     .join('\n');
 }
 
+function formatSozElapsedUz(totalSec: number): string {
+  const safe = Math.max(1, Math.round(totalSec));
+  if (safe < 60) return `${safe} soniya`;
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return secs > 0 ? `${mins} daq ${secs} son` : `${mins} daqiqa`;
+}
+
 function buildActiveRoundPayload(
   game: SozGameRecord,
   players: SozPlayerRecord[],
@@ -390,11 +417,9 @@ function buildActiveRoundPayload(
     ? escapeHtml(describer.displayName)
     : `Ishtirokchi ${game.describerTelegramId ?? ''}`;
 
-  const text = `Hozirgi navbat: <b>${describerName}</b>`;
-
   if (game.status === 'paused') {
     return {
-      text,
+      text: `🎮 <b>Yashirin So‘z</b>\nHozirgi navbat: <b>${describerName}</b>`,
       reply_markup: {
         inline_keyboard: [
           [{ text: '▶️ Davom ettirish', callback_data: `soz:resume:${game.gameId}` }],
@@ -403,11 +428,38 @@ function buildActiveRoundPayload(
     };
   }
 
+  const lines: string[] = [
+    '🎮 <b>Yashirin So‘z</b>',
+    `Hozirgi navbat: <b>${describerName}</b>`,
+  ];
+
+  if (game.lastFoundWord && game.lastWinnerName) {
+    const elapsedText =
+      typeof game.lastElapsedSec === 'number'
+        ? formatSozElapsedUz(game.lastElapsedSec)
+        : '—';
+    lines.push(
+      '',
+      `🎉 <b>${escapeHtml(game.lastWinnerName)}</b> topdi!`,
+      `🔤 So‘z: <b>${escapeHtml(game.lastFoundWord)}</b>`,
+      `⏱ Vaqt: <b>${escapeHtml(elapsedText)}</b>`,
+      '━━━━━━━━━━',
+      `👑 Keyingi boshlovchi: <b>${describerName}</b>`,
+      '💬 Taxminlaringizni guruh chatiga yozing.',
+    );
+  } else {
+    lines.push('', '💬 Taxminlaringizni guruh chatiga yozing.');
+  }
+
   const inlineKeyboard: Array<Array<Record<string, unknown>>> = [
     [
       {
-        text: 'So‘zni ko‘rish',
+        text: "🟢 👁 So'zni ko'rish",
         callback_data: `soz:reveal:${game.gameId}:${game.roundNumber}`,
+      },
+      {
+        text: "🔵 🔄 Boshqa so'z",
+        callback_data: `soz:reroll:${game.gameId}:${game.roundNumber}`,
       },
     ],
   ];
@@ -422,7 +474,7 @@ function buildActiveRoundPayload(
   }
 
   return {
-    text,
+    text: lines.join('\n'),
     reply_markup: {
       inline_keyboard: inlineKeyboard,
     },
@@ -514,6 +566,10 @@ async function finalizeAndAnnounceGame(params: {
     status: params.status,
   });
   if (!res.game || !res.finalized) return;
+  notifySozStateChanged(res.game.gameId);
+  if (res.game.chatId >= 0) {
+    return;
+  }
   await clearRoundMessageButtons(res.game.chatId, res.game.roundMessageId);
 
   if (params.status === 'cancelled') {
@@ -576,7 +632,11 @@ async function advanceRoundFlow(params: {
   excludeDescriberId?: number | null;
   transitionNotice?: string | null;
   editInPlace?: boolean;
-}): Promise<void> {
+  lastFoundWord?: string | null;
+  lastWinnerTelegramId?: number | null;
+  lastWinnerName?: string | null;
+  lastElapsedSec?: number | null;
+}): Promise<SozGameRecord | null> {
   const activePlayers = params.players.filter((p) => p.active);
   if (activePlayers.length < 2) {
     await finalizeAndAnnounceGame({
@@ -584,7 +644,7 @@ async function advanceRoundFlow(params: {
       status: 'finished',
       reasonText: '👥 O‘yinda kamida 2 ta faol o‘yinchi qolmagani uchun o‘yin yakunlandi.',
     });
-    return;
+    return null;
   }
 
   const prepared = selectNextDescriberAndWord({
@@ -602,7 +662,7 @@ async function advanceRoundFlow(params: {
       status: 'finished',
       reasonText: '⚠️ Keyingi ishtirokchi topilmadi.',
     });
-    return;
+    return null;
   }
 
   const now = Date.now();
@@ -618,44 +678,51 @@ async function advanceRoundFlow(params: {
     nextSecretCategory: prepared.categoryLabel,
     roundEndsAt,
     describeDeadlineAt,
+    lastFoundWord: params.lastFoundWord ?? null,
+    lastWinnerTelegramId: params.lastWinnerTelegramId ?? null,
+    lastWinnerName: params.lastWinnerName ?? null,
+    lastElapsedSec: params.lastElapsedSec ?? null,
   });
 
-  if (!adv.advanced || !adv.game) return;
+  if (!adv.advanced || !adv.game) return null;
+  notifySozStateChanged(adv.game.gameId);
 
-  const payload = buildActiveRoundPayload(adv.game, adv.players);
+  if (adv.game.chatId < 0) {
+    const payload = buildActiveRoundPayload(adv.game, adv.players);
 
-  if (params.editInPlace && adv.game.roundMessageId && !params.transitionNotice) {
-    const edited = await editGroupMessage(
+    if (params.editInPlace && adv.game.roundMessageId && !params.transitionNotice) {
+      const edited = await editGroupMessage(
+        adv.game.chatId,
+        adv.game.roundMessageId,
+        payload.text,
+        payload.reply_markup,
+      );
+      if (edited) {
+        scheduleSozRoundTimers({
+          gameId: adv.game.gameId,
+          chatId: adv.game.chatId,
+          roundNumber: adv.game.roundNumber,
+          roundDelayMs: SOZ_ROUND_DURATION_MS,
+          describeDelayMs: SOZ_DESCRIBE_TIMEOUT_MS,
+        });
+        return adv.game;
+      }
+    }
+
+    await clearRoundMessageButtons(adv.game.chatId, adv.game.roundMessageId);
+
+    if (params.transitionNotice) {
+      await sendGroupMessage(adv.game.chatId, params.transitionNotice);
+    }
+
+    const roundMsgId = await sendGroupMessage(
       adv.game.chatId,
-      adv.game.roundMessageId,
       payload.text,
       payload.reply_markup,
     );
-    if (edited) {
-      scheduleSozRoundTimers({
-        gameId: adv.game.gameId,
-        chatId: adv.game.chatId,
-        roundNumber: adv.game.roundNumber,
-        roundDelayMs: SOZ_ROUND_DURATION_MS,
-        describeDelayMs: SOZ_DESCRIBE_TIMEOUT_MS,
-      });
-      return;
+    if (roundMsgId) {
+      await setSozRoundMessageId(adv.game.gameId, roundMsgId);
     }
-  }
-
-  await clearRoundMessageButtons(adv.game.chatId, adv.game.roundMessageId);
-
-  if (params.transitionNotice) {
-    await sendGroupMessage(adv.game.chatId, params.transitionNotice);
-  }
-
-  const roundMsgId = await sendGroupMessage(
-    adv.game.chatId,
-    payload.text,
-    payload.reply_markup,
-  );
-  if (roundMsgId) {
-    await setSozRoundMessageId(adv.game.gameId, roundMsgId);
   }
 
   scheduleSozRoundTimers({
@@ -665,6 +732,7 @@ async function advanceRoundFlow(params: {
     roundDelayMs: SOZ_ROUND_DURATION_MS,
     describeDelayMs: SOZ_DESCRIBE_TIMEOUT_MS,
   });
+  return adv.game;
 }
 
 async function handleRoundTimeout(
@@ -997,6 +1065,10 @@ export async function handleSozGroupMessage(msg: {
     // 2. Message sent by a guessing active player
     if (doesMessageGuessSecretWord(msg.text, game.secretWord)) {
       clearSozGameTimers(game.gameId);
+      const startedMs = game.roundStartedAt ? Date.parse(game.roundStartedAt) : Date.parse(game.updatedAt);
+      const elapsedSec = Number.isFinite(startedMs)
+        ? Math.max(1, Math.round((Date.now() - startedMs) / 1000))
+        : 1;
       const updatedProjected = players.map((p) =>
         p.telegramId === senderPlayer.telegramId
           ? { ...p, score: p.score + 1, roundsWon: p.roundsWon + 1 }
@@ -1008,7 +1080,10 @@ export async function handleSozGroupMessage(msg: {
         players: updatedProjected,
         winnerTelegramId: senderPlayer.telegramId,
         preferredNextDescriberId: senderPlayer.telegramId,
-        transitionNotice: `🏆 ${formatUzMention(senderPlayer)} to‘g‘ri topdi! (+1 ochko)`,
+        lastFoundWord: game.secretWord,
+        lastWinnerTelegramId: senderPlayer.telegramId,
+        lastWinnerName: senderPlayer.displayName,
+        lastElapsedSec: elapsedSec,
       });
       return true;
     }
@@ -1154,6 +1229,7 @@ export async function handleSozCallbackQuery(
 
       if (!game.wordRevealed) {
         await markSozWordRevealed(game.gameId, game.roundNumber);
+        notifySozStateChanged(game.gameId);
         const players = await getSozPlayers(game.gameId);
         const updatedPayload = buildActiveRoundPayload(
           { ...game, wordRevealed: true },
@@ -1169,6 +1245,79 @@ export async function handleSozCallbackQuery(
             .catch(() => {});
         }
       }
+      return;
+    }
+
+    if (action === 'reroll') {
+      const roundParam = parts[3] ? Number(parts[3]) : null;
+      if (game.status !== 'active') {
+        await answerCallback(query.id, 'ℹ️ Faol o‘yin topilmadi.', true);
+        return;
+      }
+      if (game.describerTelegramId === null || query.from.id !== game.describerTelegramId) {
+        await answerCallback(query.id, '⛔ Bu sizning navbatingiz emas!', true);
+        return;
+      }
+      if (
+        roundParam !== null &&
+        Number.isFinite(roundParam) &&
+        roundParam !== game.roundNumber
+      ) {
+        await answerCallback(query.id, '⛔ Bu navbat allaqachon o‘tgan!', true);
+        return;
+      }
+
+      const exclude = game.secretWord ? [game.secretWord] : [];
+      let nextEntry = pickNextSozWord([...game.usedWords, ...exclude]);
+      if (
+        game.secretWord &&
+        nextEntry.word.toLowerCase() === game.secretWord.toLowerCase()
+      ) {
+        nextEntry = pickNextSozWord([...game.usedWords, game.secretWord]);
+      }
+
+      const now = Date.now();
+      const roundEndsAt = new Date(now + SOZ_ROUND_DURATION_MS).toISOString();
+      const describeDeadlineAt = new Date(now + SOZ_DESCRIBE_TIMEOUT_MS).toISOString();
+
+      const rerolled = await rerollSozSecretWord({
+        gameId: game.gameId,
+        expectedRoundNumber: game.roundNumber,
+        callerTelegramId: query.from.id,
+        nextSecretWord: nextEntry.word,
+        nextSecretCategory: nextEntry.categoryLabel,
+        markRevealed: true,
+        roundEndsAt,
+        describeDeadlineAt,
+      });
+
+      if (!rerolled.ok || !rerolled.game) {
+        await answerCallback(query.id, '⛔ Bu sizning navbatingiz emas!', true);
+        return;
+      }
+
+      await answerCallback(query.id, `Sizning so‘zingiz: ${nextEntry.word}`, true);
+      notifySozStateChanged(game.gameId);
+
+      if (!game.wordRevealed && game.roundMessageId) {
+        const players = await getSozPlayers(game.gameId);
+        const updatedPayload = buildActiveRoundPayload(rerolled.game, players);
+        await activeTransport
+          .callApi('editMessageReplyMarkup', {
+            chat_id: game.chatId,
+            message_id: game.roundMessageId,
+            reply_markup: updatedPayload.reply_markup,
+          })
+          .catch(() => {});
+      }
+
+      scheduleSozRoundTimers({
+        gameId: rerolled.game.gameId,
+        chatId: rerolled.game.chatId,
+        roundNumber: rerolled.game.roundNumber,
+        roundDelayMs: SOZ_ROUND_DURATION_MS,
+        describeDelayMs: SOZ_DESCRIBE_TIMEOUT_MS,
+      });
       return;
     }
 
@@ -1264,6 +1413,7 @@ export async function handleSozCallbackQuery(
       }
 
       await answerCallback(query.id, '✅ Siz o‘yinga qo‘shildingiz!', false);
+      notifySozStateChanged(joinRes.game.gameId);
       if (joinRes.game.lobbyMessageId) {
         const payload = buildLobbyPayload(joinRes.game, joinRes.players);
         await editGroupMessage(
@@ -1442,6 +1592,7 @@ export async function handleSozCallbackQuery(
         roundDelayMs: SOZ_ROUND_DURATION_MS,
         describeDelayMs: SOZ_DESCRIBE_TIMEOUT_MS,
       });
+      notifySozStateChanged(started.game.gameId);
       return;
     }
 
@@ -1626,4 +1777,480 @@ export async function handleSozCallbackQuery(
   });
 
   return true;
+}
+
+// ---------------------------------------------------------------------------
+// Mini App synchronized API handlers (strictly enforces same server rules)
+// ---------------------------------------------------------------------------
+
+export async function createMiniAppSozRoom(actor: {
+  actorId: number;
+  username: string;
+  displayName: string;
+}): Promise<HiddenWordPublicRoomState> {
+  const virtualChatId = Date.now() + crypto.randomInt(1000, 99999);
+  const created = await createSozRegistrationLobby({
+    chatId: virtualChatId,
+    chatTitle: `${actor.displayName} xonasi`,
+    hostTelegramId: actor.actorId,
+    hostUsername: actor.username,
+    hostDisplayName: actor.displayName,
+  });
+  await joinSozLobby({
+    gameId: created.game.gameId,
+    telegramId: actor.actorId,
+    username: actor.username,
+    displayName: actor.displayName,
+    maxPlayers: SOZ_MAX_PLAYERS,
+  });
+  const freshGame = (await getSozGameById(created.game.gameId)) ?? created.game;
+  const players = await getSozPlayers(created.game.gameId);
+  notifySozStateChanged(created.game.gameId);
+  return buildSozPublicSnapshot(freshGame, players);
+}
+
+export async function joinMiniAppSozRoom(
+  gameId: string,
+  actor: { actorId: number; username: string; displayName: string },
+): Promise<{
+  ok: boolean;
+  error?: string;
+  statusCode?: number;
+  room?: HiddenWordPublicRoomState;
+}> {
+  const snap = await getSozGameById(gameId);
+  if (!snap) return { ok: false, error: 'O‘yin topilmadi', statusCode: 404 };
+
+  return withSozChatLock(snap.chatId, async () => {
+    const res = await joinSozLobby({
+      gameId,
+      telegramId: actor.actorId,
+      username: actor.username,
+      displayName: actor.displayName,
+      maxPlayers: SOZ_MAX_PLAYERS,
+    });
+    if (res.outcome === 'closed' || !res.game) {
+      return { ok: false, error: 'Ro‘yxatga olish yopilgan', statusCode: 409 };
+    }
+    if (res.outcome === 'full') {
+      return { ok: false, error: 'Xona to‘lgan', statusCode: 409 };
+    }
+    notifySozStateChanged(gameId);
+    return { ok: true, room: buildSozPublicSnapshot(res.game, res.players) };
+  });
+}
+
+export async function startMiniAppSozRoom(
+  gameId: string,
+  actorId: number,
+): Promise<{
+  ok: boolean;
+  error?: string;
+  statusCode?: number;
+  room?: HiddenWordPublicRoomState;
+}> {
+  const snap = await getSozGameById(gameId);
+  if (!snap) return { ok: false, error: 'O‘yin topilmadi', statusCode: 404 };
+
+  return withSozChatLock(snap.chatId, async () => {
+    const game = await getSozGameById(gameId);
+    if (!game) return { ok: false, error: 'O‘yin topilmadi', statusCode: 404 };
+    if (game.status !== 'registration') {
+      return { ok: false, error: 'O‘yin allaqachon boshlangan', statusCode: 409 };
+    }
+    if (game.chatId < 0) {
+      const isAdmin = await isTelegramGroupAdmin(game.chatId, actorId);
+      if (!isAdmin) {
+        return {
+          ok: false,
+          error: '⛔ O‘yinni faqat guruh administratorlari boshlashi mumkin!',
+          statusCode: 403,
+        };
+      }
+    } else if (game.hostTelegramId !== actorId) {
+      return {
+        ok: false,
+        error: '⛔ O‘yinni faqat xona yaratuvchisi boshlashi mumkin!',
+        statusCode: 403,
+      };
+    }
+
+    const players = await getSozPlayers(gameId);
+    const activePlayers = players.filter((p) => p.active);
+    if (activePlayers.length < SOZ_MIN_PLAYERS) {
+      return {
+        ok: false,
+        error: `⚠️ Boshlash uchun kamida ${SOZ_MIN_PLAYERS} ta ishtirokchi kerak (hozir: ${activePlayers.length} ta)`,
+        statusCode: 400,
+      };
+    }
+
+    const prepared = selectNextDescriberAndWord({
+      activePlayers,
+      usedWords: game.usedWords,
+    });
+    if (!prepared) {
+      return { ok: false, error: 'Ishtirokchi topilmadi', statusCode: 500 };
+    }
+
+    const now = Date.now();
+    const roundEndsAt = new Date(now + SOZ_ROUND_DURATION_MS).toISOString();
+    const describeDeadlineAt = new Date(now + SOZ_DESCRIBE_TIMEOUT_MS).toISOString();
+    const started = await startSozGameRound({
+      gameId,
+      describerTelegramId: prepared.player.telegramId,
+      secretWord: prepared.word,
+      secretCategory: prepared.categoryLabel,
+      roundEndsAt,
+      describeDeadlineAt,
+    });
+    if (!started.started || !started.game) {
+      return { ok: false, error: 'O‘yinni boshlab bo‘lmadi', statusCode: 409 };
+    }
+
+    if (started.game.chatId < 0) {
+      const payload = buildActiveRoundPayload(started.game, started.players);
+      const roundMsgId = await sendGroupMessage(
+        started.game.chatId,
+        payload.text,
+        payload.reply_markup,
+      );
+      if (roundMsgId) {
+        await setSozRoundMessageId(started.game.gameId, roundMsgId);
+      }
+    }
+
+    scheduleSozRoundTimers({
+      gameId: started.game.gameId,
+      chatId: started.game.chatId,
+      roundNumber: started.game.roundNumber,
+      roundDelayMs: SOZ_ROUND_DURATION_MS,
+      describeDelayMs: SOZ_DESCRIBE_TIMEOUT_MS,
+    });
+    notifySozStateChanged(gameId);
+    return { ok: true, room: buildSozPublicSnapshot(started.game, started.players) };
+  });
+}
+
+export async function revealSozWordFromApp(
+  gameId: string,
+  actorId: number,
+): Promise<{
+  ok: boolean;
+  error?: string;
+  statusCode?: number;
+  secretWord?: string;
+  secretCategory?: string | null;
+  room?: HiddenWordPublicRoomState;
+}> {
+  const snap = await getSozGameById(gameId);
+  if (!snap) return { ok: false, error: 'O‘yin topilmadi', statusCode: 404 };
+
+  return withSozChatLock(snap.chatId, async () => {
+    const game = await getSozGameById(gameId);
+    if (!game) return { ok: false, error: 'O‘yin topilmadi', statusCode: 404 };
+    if (game.status !== 'active') {
+      return { ok: false, error: 'O‘yin faol holatda emas', statusCode: 409 };
+    }
+    if (game.describerTelegramId !== actorId) {
+      return {
+        ok: false,
+        error: '⛔ Bu sizning navbatingiz emas!',
+        statusCode: 403,
+      };
+    }
+    if (!game.secretWord) {
+      return { ok: false, error: 'Yashirin so‘z topilmadi', statusCode: 404 };
+    }
+
+    if (!game.wordRevealed) {
+      await markSozWordRevealed(game.gameId, game.roundNumber);
+    }
+    const fresh = (await getSozGameById(game.gameId)) ?? { ...game, wordRevealed: true };
+    const players = await getSozPlayers(game.gameId);
+
+    if (!game.wordRevealed && fresh.chatId < 0 && fresh.roundMessageId) {
+      const updatedPayload = buildActiveRoundPayload(fresh, players);
+      await activeTransport
+        .callApi('editMessageReplyMarkup', {
+          chat_id: fresh.chatId,
+          message_id: fresh.roundMessageId,
+          reply_markup: updatedPayload.reply_markup,
+        })
+        .catch(() => {});
+    }
+
+    notifySozStateChanged(game.gameId);
+    return {
+      ok: true,
+      secretWord: fresh.secretWord ?? game.secretWord,
+      secretCategory: fresh.secretCategory,
+      room: buildSozPublicSnapshot(fresh, players),
+    };
+  });
+}
+
+export async function rerollSozWordFromApp(
+  gameId: string,
+  actorId: number,
+): Promise<{
+  ok: boolean;
+  error?: string;
+  statusCode?: number;
+  secretWord?: string;
+  secretCategory?: string | null;
+  room?: HiddenWordPublicRoomState;
+}> {
+  const snap = await getSozGameById(gameId);
+  if (!snap) return { ok: false, error: 'O‘yin topilmadi', statusCode: 404 };
+
+  return withSozChatLock(snap.chatId, async () => {
+    const game = await getSozGameById(gameId);
+    if (!game) return { ok: false, error: 'O‘yin topilmadi', statusCode: 404 };
+    if (game.status !== 'active') {
+      return { ok: false, error: 'O‘yin faol holatda emas', statusCode: 409 };
+    }
+    if (game.describerTelegramId !== actorId) {
+      return {
+        ok: false,
+        error: '⛔ Bu sizning navbatingiz emas!',
+        statusCode: 403,
+      };
+    }
+
+    const exclude = game.secretWord ? [game.secretWord] : [];
+    let nextEntry = pickNextSozWord([...game.usedWords, ...exclude]);
+    if (
+      game.secretWord &&
+      nextEntry.word.toLowerCase() === game.secretWord.toLowerCase()
+    ) {
+      nextEntry = pickNextSozWord([...game.usedWords, game.secretWord]);
+    }
+
+    const now = Date.now();
+    const roundEndsAt = new Date(now + SOZ_ROUND_DURATION_MS).toISOString();
+    const describeDeadlineAt = new Date(now + SOZ_DESCRIBE_TIMEOUT_MS).toISOString();
+
+    const rerolled = await rerollSozSecretWord({
+      gameId: game.gameId,
+      expectedRoundNumber: game.roundNumber,
+      callerTelegramId: actorId,
+      nextSecretWord: nextEntry.word,
+      nextSecretCategory: nextEntry.categoryLabel,
+      markRevealed: true,
+      roundEndsAt,
+      describeDeadlineAt,
+    });
+
+    if (!rerolled.ok || !rerolled.game) {
+      return {
+        ok: false,
+        error: '⛔ Bu sizning navbatingiz emas!',
+        statusCode: 403,
+      };
+    }
+
+    const players = await getSozPlayers(game.gameId);
+    if (!game.wordRevealed && rerolled.game.chatId < 0 && rerolled.game.roundMessageId) {
+      const updatedPayload = buildActiveRoundPayload(rerolled.game, players);
+      await activeTransport
+        .callApi('editMessageReplyMarkup', {
+          chat_id: rerolled.game.chatId,
+          message_id: rerolled.game.roundMessageId,
+          reply_markup: updatedPayload.reply_markup,
+        })
+        .catch(() => {});
+    }
+
+    scheduleSozRoundTimers({
+      gameId: rerolled.game.gameId,
+      chatId: rerolled.game.chatId,
+      roundNumber: rerolled.game.roundNumber,
+      roundDelayMs: SOZ_ROUND_DURATION_MS,
+      describeDelayMs: SOZ_DESCRIBE_TIMEOUT_MS,
+    });
+    notifySozStateChanged(game.gameId);
+
+    return {
+      ok: true,
+      secretWord: nextEntry.word,
+      secretCategory: nextEntry.categoryLabel,
+      room: buildSozPublicSnapshot(rerolled.game, players),
+    };
+  });
+}
+
+export async function advanceSozTurnFromApp(
+  gameId: string,
+  actorId: number,
+): Promise<{
+  ok: boolean;
+  error?: string;
+  statusCode?: number;
+  room?: HiddenWordPublicRoomState;
+}> {
+  const snap = await getSozGameById(gameId);
+  if (!snap) return { ok: false, error: 'O‘yin topilmadi', statusCode: 404 };
+
+  return withSozChatLock(snap.chatId, async () => {
+    const game = await getSozGameById(gameId);
+    if (!game) return { ok: false, error: 'O‘yin topilmadi', statusCode: 404 };
+    if (game.status !== 'active') {
+      return { ok: false, error: 'O‘yin faol holatda emas', statusCode: 409 };
+    }
+    if (game.describerTelegramId !== actorId) {
+      return {
+        ok: false,
+        error: '⛔ Bu sizning navbatingiz emas!',
+        statusCode: 403,
+      };
+    }
+
+    clearSozGameTimers(game.gameId);
+    const players = await getSozPlayers(game.gameId);
+    const nextGame = await advanceRoundFlow({
+      game,
+      players,
+      winnerTelegramId: null,
+      excludeDescriberId: game.describerTelegramId,
+      editInPlace: true,
+    });
+
+    const freshGame = nextGame ?? (await getSozGameById(game.gameId));
+    const freshPlayers = await getSozPlayers(game.gameId);
+    if (!freshGame) return { ok: false, error: 'O‘yin yakunlandi', statusCode: 409 };
+    return { ok: true, room: buildSozPublicSnapshot(freshGame, freshPlayers) };
+  });
+}
+
+export async function submitSozGuessFromApp(
+  gameId: string,
+  actorId: number,
+  rawText: string,
+): Promise<{
+  ok: boolean;
+  error?: string;
+  statusCode?: number;
+  guessed?: boolean;
+  cheated?: boolean;
+  room?: HiddenWordPublicRoomState;
+}> {
+  const text = rawText.trim();
+  if (!text) return { ok: false, error: 'So‘z kiriting', statusCode: 400 };
+  const snap = await getSozGameById(gameId);
+  if (!snap) return { ok: false, error: 'O‘yin topilmadi', statusCode: 404 };
+
+  return withSozChatLock(snap.chatId, async () => {
+    const game = await getSozGameById(gameId);
+    if (!game || game.status !== 'active' || !game.secretWord) {
+      return { ok: false, error: 'Faol o‘yin topilmadi', statusCode: 409 };
+    }
+    const players = await getSozPlayers(game.gameId);
+    const sender = players.find((p) => p.telegramId === actorId && p.active);
+    if (!sender) {
+      return { ok: false, error: 'Siz bu o‘yin ishtirokchisi emassiz', statusCode: 403 };
+    }
+
+    if (actorId === game.describerTelegramId) {
+      if (doesDescriberCheatWithSecretWord(text, game.secretWord)) {
+        clearSozGameTimers(game.gameId);
+        await advanceRoundFlow({
+          game,
+          players,
+          winnerTelegramId: null,
+          excludeDescriberId: actorId,
+          editInPlace: true,
+        });
+        const freshGame = (await getSozGameById(game.gameId)) ?? game;
+        const freshPlayers = await getSozPlayers(game.gameId);
+        return {
+          ok: true,
+          guessed: false,
+          cheated: true,
+          room: buildSozPublicSnapshot(freshGame, freshPlayers),
+        };
+      }
+      return {
+        ok: true,
+        guessed: false,
+        cheated: false,
+        room: buildSozPublicSnapshot(game, players),
+      };
+    }
+
+    if (doesMessageGuessSecretWord(text, game.secretWord)) {
+      clearSozGameTimers(game.gameId);
+      const startedMs = game.roundStartedAt ? Date.parse(game.roundStartedAt) : Date.parse(game.updatedAt);
+      const elapsedSec = Number.isFinite(startedMs)
+        ? Math.max(1, Math.round((Date.now() - startedMs) / 1000))
+        : 1;
+      const updatedProjected = players.map((p) =>
+        p.telegramId === sender.telegramId
+          ? { ...p, score: p.score + 1, roundsWon: p.roundsWon + 1 }
+          : p,
+      );
+      const nextGame = await advanceRoundFlow({
+        game,
+        players: updatedProjected,
+        winnerTelegramId: sender.telegramId,
+        preferredNextDescriberId: sender.telegramId,
+        lastFoundWord: game.secretWord,
+        lastWinnerTelegramId: sender.telegramId,
+        lastWinnerName: sender.displayName,
+        lastElapsedSec: elapsedSec,
+        editInPlace: true,
+      });
+      const freshGame = nextGame ?? (await getSozGameById(game.gameId)) ?? game;
+      const freshPlayers = await getSozPlayers(game.gameId);
+      return {
+        ok: true,
+        guessed: true,
+        cheated: false,
+        room: buildSozPublicSnapshot(freshGame, freshPlayers),
+      };
+    }
+
+    return {
+      ok: true,
+      guessed: false,
+      cheated: false,
+      room: buildSozPublicSnapshot(game, players),
+    };
+  });
+}
+
+export async function stopMiniAppSozRoom(
+  gameId: string,
+  actorId: number,
+): Promise<{ ok: boolean; error?: string; statusCode?: number }> {
+  const snap = await getSozGameById(gameId);
+  if (!snap) return { ok: false, error: 'O‘yin topilmadi', statusCode: 404 };
+
+  return withSozChatLock(snap.chatId, async () => {
+    const game = await getSozGameById(gameId);
+    if (!game) return { ok: false, error: 'O‘yin topilmadi', statusCode: 404 };
+    if (game.chatId < 0) {
+      const isAdmin = await isTelegramGroupAdmin(game.chatId, actorId);
+      if (!isAdmin) {
+        return {
+          ok: false,
+          error: '⛔ O‘yinni faqat guruh administratorlari to‘xtata oladi!',
+          statusCode: 403,
+        };
+      }
+    } else if (game.hostTelegramId !== actorId) {
+      return {
+        ok: false,
+        error: '⛔ O‘yinni faqat xona yaratuvchisi to‘xtata oladi!',
+        statusCode: 403,
+      };
+    }
+
+    await finalizeAndAnnounceGame({
+      gameId: game.gameId,
+      status: game.status === 'registration' ? 'cancelled' : 'finished',
+      reasonText: '🛑 O‘yin yakunlandi.',
+    });
+    return { ok: true };
+  });
 }

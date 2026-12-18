@@ -24,6 +24,7 @@ import {
   checkDatabaseHealth,
   claimAdminPasswordHash,
   consumePendingTelegramTableInvite,
+  consumePendingTelegramUnoInvite,
   createSubscriptionChannel,
   deleteChannelLogoByUrl,
   deleteSubscriptionChannel,
@@ -42,6 +43,8 @@ import {
   getSozOverviewData,
   getSubscriptionConfig,
   getTopLeaderboard,
+  getUnoLeaderboard,
+  getUnoStatsForPlayer,
   getUnreadNotificationsCount,
   getUserById,
   initDatabase,
@@ -52,6 +55,8 @@ import {
   removeFriend,
   replacePrimarySubscriptionChannel,
   respondToFriendRequest,
+  getActiveSozPublicRoomForActor,
+  getSozPublicRoomSnapshotById,
   saveChannelLogoBinary,
   searchPlayers,
   sendFriendRequest,
@@ -67,6 +72,7 @@ import {
   submitBotPlayerMove,
 } from './server/botSessions.ts';
 import {
+  broadcastSozGameRoom,
   getActiveRoomForPlayer,
   getOnlinePlayersCount,
   handleWsClientMessage,
@@ -75,6 +81,7 @@ import {
   registerPlayerSocket,
   unregisterPlayerSocket,
 } from './server/multiplayer.ts';
+import { getActiveUnoRoomForPlayer } from './server/unoManager.ts';
 import {
   checkBotAdminPermissionsOnChannels,
   ensureTelegramBotWebhook,
@@ -85,11 +92,23 @@ import {
   verifyTelegramWebhookSecret,
 } from './server/telegramBot.ts';
 import { rehydrateMafiaTimers } from './server/mafiaBot.ts';
-import { rehydrateSozTimers } from './server/sozBot.ts';
+import {
+  advanceSozTurnFromApp,
+  createMiniAppSozRoom,
+  joinMiniAppSozRoom,
+  rehydrateSozTimers,
+  rerollSozWordFromApp,
+  revealSozWordFromApp,
+  setSozStateChangeListener,
+  startMiniAppSozRoom,
+  stopMiniAppSozRoom,
+  submitSozGuessFromApp,
+} from './server/sozBot.ts';
 import type {
   CheckersDifficulty,
   LeaderboardCategory,
   OnlineCheckersRoomState,
+  UnoClientRoomState,
   UserProfile,
   WsClientMessage,
 } from './src/shared/types.ts';
@@ -133,6 +152,17 @@ function enrichActiveRoomLinks(
   };
 }
 
+function enrichActiveUnoRoomLinks(
+  room: UnoClientRoomState | null,
+  req: express.Request,
+): UnoClientRoomState | null {
+  if (!room) return null;
+  return {
+    ...room,
+    inviteUrl: buildTableInviteLink(room.inviteToken, getRequestOrigin(req)),
+  };
+}
+
 function detectSafeImageFormat(buf: Buffer): {
   ext: 'png' | 'jpg' | 'webp';
   mime: string;
@@ -161,7 +191,25 @@ function detectSafeImageFormat(buf: Buffer): {
   return null;
 }
 
+function getSozActorIdForSession(session: {
+  playerId: string;
+  telegramId: number | null;
+}): number {
+  if (typeof session.telegramId === 'number' && Number.isFinite(session.telegramId)) {
+    return session.telegramId;
+  }
+  const digest = crypto.createHash('sha256').update(session.playerId).digest();
+  const num = digest.readUInt32BE(0) % 900_000_000;
+  return -(100_000 + num);
+}
+
 async function bootstrapServer() {
+  setSozStateChangeListener((gameId) => {
+    broadcastSozGameRoom(gameId).catch((err) => {
+      console.error('Soz WS broadcast error:', err);
+    });
+  });
+
   if (isDatabaseConfigured()) {
     await initDatabase();
     await Promise.all([rehydrateMafiaTimers(), rehydrateSozTimers()]);
@@ -286,6 +334,7 @@ async function bootstrapServer() {
         leaderboard,
         history,
         activeRoom,
+        activeUnoRoom,
         friendIds,
         pendingRequestsCount,
         unreadNotificationsCount,
@@ -299,16 +348,21 @@ async function bootstrapServer() {
         getTopLeaderboard(3, isPlayerOnline),
         getPlayerMatchHistory(profile.playerId, 25),
         getActiveRoomForPlayer(profile.playerId),
+        getActiveUnoRoomForPlayer(profile.playerId),
         getFriendIds(profile.playerId),
         getPendingIncomingCount(profile.playerId),
         getUnreadNotificationsCount(profile.playerId),
         getReferralCompetitionData(),
       ]);
 
-      const pendingGameInvite =
+      const [pendingGameInvite, pendingUnoInvite] = await Promise.all([
         !activeRoom && profile.telegramId
-          ? await consumePendingTelegramTableInvite(profile.telegramId)
-          : null;
+          ? consumePendingTelegramTableInvite(profile.telegramId)
+          : Promise.resolve(null),
+        !activeUnoRoom && profile.telegramId
+          ? consumePendingTelegramUnoInvite(profile.telegramId)
+          : Promise.resolve(null),
+      ]);
 
       res.json({
         token,
@@ -318,7 +372,9 @@ async function bootstrapServer() {
         history,
         onlinePlayers: getOnlinePlayersCount(),
         activeRoom: enrichActiveRoomLinks(activeRoom, req),
+        activeUnoRoom: enrichActiveUnoRoomLinks(activeUnoRoom, req),
         pendingGameInviteToken: pendingGameInvite?.inviteToken ?? null,
+        pendingUnoInviteToken: pendingUnoInvite?.inviteToken ?? null,
         friendsCount: friendIds.length,
         pendingRequestsCount,
         unreadNotificationsCount,
@@ -352,6 +408,7 @@ async function bootstrapServer() {
           leaderboard,
           history,
           activeRoom,
+          activeUnoRoom,
           friendIds,
           pendingRequestsCount,
           unreadNotificationsCount,
@@ -365,16 +422,21 @@ async function bootstrapServer() {
           getTopLeaderboard(3, isPlayerOnline),
           getPlayerMatchHistory(profile.playerId, 25),
           getActiveRoomForPlayer(profile.playerId),
+          getActiveUnoRoomForPlayer(profile.playerId),
           getFriendIds(profile.playerId),
           getPendingIncomingCount(profile.playerId),
           getUnreadNotificationsCount(profile.playerId),
           getReferralCompetitionData(),
         ]);
 
-        const pendingGameInvite =
+        const [pendingGameInvite, pendingUnoInvite] = await Promise.all([
           !activeRoom && profile.telegramId
-            ? await consumePendingTelegramTableInvite(profile.telegramId)
-            : null;
+            ? consumePendingTelegramTableInvite(profile.telegramId)
+            : Promise.resolve(null),
+          !activeUnoRoom && profile.telegramId
+            ? consumePendingTelegramUnoInvite(profile.telegramId)
+            : Promise.resolve(null),
+        ]);
 
         res.json({
           profile,
@@ -383,7 +445,9 @@ async function bootstrapServer() {
           history,
           onlinePlayers: getOnlinePlayersCount(),
           activeRoom: enrichActiveRoomLinks(activeRoom, req),
+          activeUnoRoom: enrichActiveUnoRoomLinks(activeUnoRoom, req),
           pendingGameInviteToken: pendingGameInvite?.inviteToken ?? null,
+          pendingUnoInviteToken: pendingUnoInvite?.inviteToken ?? null,
           friendsCount: friendIds.length,
           pendingRequestsCount,
           unreadNotificationsCount,
@@ -818,9 +882,11 @@ async function bootstrapServer() {
     async (req: AuthenticatedRequest, res) => {
       try {
         const session = req.authSession!;
-        const [bot, overview] = await Promise.all([
+        const actorId = getSozActorIdForSession(session);
+        const [bot, overview, activeRoom] = await Promise.all([
           getBotPublicIdentity(),
           getSozOverviewData(session.telegramId),
+          getActiveSozPublicRoomForActor(actorId),
         ]);
         const botUsername = bot.username;
         res.json({
@@ -830,6 +896,8 @@ async function bootstrapServer() {
             addToGroupUrl: botUsername
               ? `https://t.me/${encodeURIComponent(botUsername)}?startgroup=soz`
               : null,
+            activeRoom,
+            myActorId: actorId,
           },
         });
       } catch (err) {
@@ -837,6 +905,217 @@ async function bootstrapServer() {
         res.status(500).json({
           error: 'Yashirin So‘z o‘yini ma’lumotlarini yuklab bo‘lmadi',
         });
+      }
+    },
+  );
+
+  app.post(
+    '/api/soz/room/create',
+    requireAuthMiddleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const session = req.authSession!;
+        const user = await getUserById(session.playerId);
+        const actorId = getSozActorIdForSession(session);
+        const room = await createMiniAppSozRoom({
+          actorId,
+          username: user?.username ?? '',
+          displayName: user?.displayName ?? 'Ishtirokchi',
+        });
+        res.json({ room });
+      } catch (err) {
+        console.error('Create Soz room error:', err);
+        res.status(500).json({ error: 'Yashirin So‘z xonasini yaratib bo‘lmadi' });
+      }
+    },
+  );
+
+  app.get(
+    '/api/soz/room/:gameId',
+    requireAuthMiddleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const gameId = String(req.params.gameId ?? '').trim();
+        const room = gameId ? await getSozPublicRoomSnapshotById(gameId) : null;
+        if (!room) {
+          res.status(404).json({ error: 'O‘yin topilmadi' });
+          return;
+        }
+        res.json({ room });
+      } catch (err) {
+        console.error('Get Soz room error:', err);
+        res.status(500).json({ error: 'O‘yin ma’lumotlarini yuklab bo‘lmadi' });
+      }
+    },
+  );
+
+  app.post(
+    '/api/soz/room/:gameId/join',
+    requireAuthMiddleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const session = req.authSession!;
+        const user = await getUserById(session.playerId);
+        const actorId = getSozActorIdForSession(session);
+        const result = await joinMiniAppSozRoom(String(req.params.gameId ?? ''), {
+          actorId,
+          username: user?.username ?? '',
+          displayName: user?.displayName ?? 'Ishtirokchi',
+        });
+        if (!result.ok) {
+          res.status(result.statusCode ?? 400).json({ error: result.error });
+          return;
+        }
+        res.json({ room: result.room });
+      } catch (err) {
+        console.error('Join Soz room error:', err);
+        res.status(500).json({ error: 'Xonaga qo‘shilib bo‘lmadi' });
+      }
+    },
+  );
+
+  app.post(
+    '/api/soz/room/:gameId/start',
+    requireAuthMiddleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const actorId = getSozActorIdForSession(req.authSession!);
+        const result = await startMiniAppSozRoom(
+          String(req.params.gameId ?? ''),
+          actorId,
+        );
+        if (!result.ok) {
+          res.status(result.statusCode ?? 400).json({ error: result.error });
+          return;
+        }
+        res.json({ room: result.room });
+      } catch (err) {
+        console.error('Start Soz room error:', err);
+        res.status(500).json({ error: 'O‘yinni boshlab bo‘lmadi' });
+      }
+    },
+  );
+
+  app.post(
+    '/api/soz/room/:gameId/reveal',
+    requireAuthMiddleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const actorId = getSozActorIdForSession(req.authSession!);
+        const result = await revealSozWordFromApp(
+          String(req.params.gameId ?? ''),
+          actorId,
+        );
+        if (!result.ok) {
+          res.status(result.statusCode ?? 403).json({ error: result.error });
+          return;
+        }
+        res.json({
+          secretWord: result.secretWord,
+          secretCategory: result.secretCategory ?? null,
+          room: result.room,
+        });
+      } catch (err) {
+        console.error('Reveal Soz word error:', err);
+        res.status(500).json({ error: 'So‘zni ochib bo‘lmadi' });
+      }
+    },
+  );
+
+  app.post(
+    '/api/soz/room/:gameId/reroll',
+    requireAuthMiddleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const actorId = getSozActorIdForSession(req.authSession!);
+        const result = await rerollSozWordFromApp(
+          String(req.params.gameId ?? ''),
+          actorId,
+        );
+        if (!result.ok) {
+          res.status(result.statusCode ?? 403).json({ error: result.error });
+          return;
+        }
+        res.json({
+          secretWord: result.secretWord,
+          secretCategory: result.secretCategory ?? null,
+          room: result.room,
+        });
+      } catch (err) {
+        console.error('Reroll Soz word error:', err);
+        res.status(500).json({ error: 'Yangi so‘z tanlab bo‘lmadi' });
+      }
+    },
+  );
+
+  app.post(
+    '/api/soz/room/:gameId/next',
+    requireAuthMiddleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const actorId = getSozActorIdForSession(req.authSession!);
+        const result = await advanceSozTurnFromApp(
+          String(req.params.gameId ?? ''),
+          actorId,
+        );
+        if (!result.ok) {
+          res.status(result.statusCode ?? 403).json({ error: result.error });
+          return;
+        }
+        res.json({ room: result.room });
+      } catch (err) {
+        console.error('Next Soz turn error:', err);
+        res.status(500).json({ error: 'Navbatni o‘tkazib bo‘lmadi' });
+      }
+    },
+  );
+
+  app.post(
+    '/api/soz/room/:gameId/guess',
+    requireAuthMiddleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const actorId = getSozActorIdForSession(req.authSession!);
+        const guessText = String(req.body?.guess ?? '');
+        const result = await submitSozGuessFromApp(
+          String(req.params.gameId ?? ''),
+          actorId,
+          guessText,
+        );
+        if (!result.ok) {
+          res.status(result.statusCode ?? 400).json({ error: result.error });
+          return;
+        }
+        res.json({
+          guessed: result.guessed ?? false,
+          cheated: result.cheated ?? false,
+          room: result.room,
+        });
+      } catch (err) {
+        console.error('Guess Soz word error:', err);
+        res.status(500).json({ error: 'Taxminni tekshirib bo‘lmadi' });
+      }
+    },
+  );
+
+  app.post(
+    '/api/soz/room/:gameId/stop',
+    requireAuthMiddleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const actorId = getSozActorIdForSession(req.authSession!);
+        const result = await stopMiniAppSozRoom(
+          String(req.params.gameId ?? ''),
+          actorId,
+        );
+        if (!result.ok) {
+          res.status(result.statusCode ?? 403).json({ error: result.error });
+          return;
+        }
+        res.json({ ok: true });
+      } catch (err) {
+        console.error('Stop Soz room error:', err);
+        res.status(500).json({ error: 'O‘yinni to‘xtatib bo‘lmadi' });
       }
     },
   );
@@ -911,6 +1190,40 @@ async function bootstrapServer() {
       } catch (err) {
         console.error('Leaderboard error:', err);
         res.status(500).json({ error: 'Не удалось загрузить таблицу лидеров' });
+      }
+    },
+  );
+
+  app.get(
+    '/api/uno/leaderboard',
+    requireAuthMiddleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const session = req.authSession!;
+        const data = await getUnoLeaderboard(
+          session.playerId,
+          isPlayerOnline,
+          100,
+        );
+        res.json(data);
+      } catch (err) {
+        console.error('UNO leaderboard error:', err);
+        res.status(500).json({ error: 'Не удалось загрузить рейтинг UNO' });
+      }
+    },
+  );
+
+  app.get(
+    '/api/uno/stats',
+    requireAuthMiddleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const session = req.authSession!;
+        const unoStats = await getUnoStatsForPlayer(session.playerId);
+        res.json({ unoStats });
+      } catch (err) {
+        console.error('UNO stats error:', err);
+        res.status(500).json({ error: 'Не удалось загрузить статистику UNO' });
       }
     },
   );
@@ -1267,10 +1580,20 @@ async function bootstrapServer() {
       wsAlive.set(ws, true);
 
       registerPlayerSocket(auth.playerId, ws)
-        .then(() => getActiveRoomForPlayer(auth.playerId))
-        .then((activeRoom) => {
+        .then(() =>
+          Promise.all([
+            getActiveRoomForPlayer(auth.playerId),
+            getActiveUnoRoomForPlayer(auth.playerId),
+          ]),
+        )
+        .then(([activeRoom, activeUnoRoom]) => {
           if (activeRoom && ws.readyState === 1) {
             ws.send(JSON.stringify({ type: 'ROOM_STATE', room: activeRoom }));
+          }
+          if (activeUnoRoom && ws.readyState === 1) {
+            ws.send(
+              JSON.stringify({ type: 'UNO_ROOM_STATE', room: activeUnoRoom }),
+            );
           }
         })
         .catch((err) => {

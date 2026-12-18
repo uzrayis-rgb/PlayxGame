@@ -1,9 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Position } from '../shared/checkersEngine';
 import type {
+  UnoBotDifficulty,
+  UnoColor,
+  UnoPlayerCount,
+} from '../shared/unoEngine';
+import type {
   AppNotification,
   FriendInfo,
   FriendRequestInfo,
+  HiddenWordPublicRoomState,
   LeaderboardCategory,
   LeaderboardEntry,
   LeaderboardResponse,
@@ -12,6 +18,9 @@ import type {
   PlayerSearchResult,
   ReferralCompetitionData,
   SubscriptionStatus,
+  UnoClientRoomState,
+  UnoLeaderboardResponse,
+  UnoMatchmakingStatus,
   UserProfile,
   WsClientMessage,
   WsServerMessage,
@@ -20,6 +29,7 @@ import {
   getLaunchGameInviteToken,
   getLaunchReferralCode,
   getLaunchStartRoomCode,
+  getLaunchUnoInviteToken,
   getTelegramAuthPayload,
   triggerHaptic,
 } from '../services/telegram';
@@ -53,6 +63,12 @@ export interface PlatformSessionState {
   leaderboardLoading: boolean;
   leaderboardError: string | null;
   referralCompetition: ReferralCompetitionData | null;
+  activeSozRoom: HiddenWordPublicRoomState | null;
+  unoRoom: UnoClientRoomState | null;
+  unoMatchmaking: UnoMatchmakingStatus;
+  unoLeaderboard: UnoLeaderboardResponse | null;
+  unoLeaderboardLoading: boolean;
+  unoLeaderboardError: string | null;
 }
 
 export function usePlatformSession() {
@@ -84,6 +100,17 @@ export function usePlatformSession() {
     leaderboardLoading: false,
     leaderboardError: null,
     referralCompetition: null,
+    activeSozRoom: null,
+    unoRoom: null,
+    unoMatchmaking: {
+      searching: false,
+      playerCount: null,
+      foundCount: 0,
+      targetCount: null,
+    },
+    unoLeaderboard: null,
+    unoLeaderboardLoading: false,
+    unoLeaderboardError: null,
   });
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -98,8 +125,13 @@ export function usePlatformSession() {
   const pendingTableInviteTokenRef = useRef<string | null>(
     getLaunchGameInviteToken(),
   );
+  const pendingUnoInviteTokenRef = useRef<string | null>(
+    getLaunchUnoInviteToken(),
+  );
   const activeRoomIdRef = useRef<string | null>(null);
+  const activeUnoRoomIdRef = useRef<string | null>(null);
   const wasSearchingRef = useRef(false);
+  const wasSearchingUnoRef = useRef<UnoPlayerCount | null>(null);
   const pendingActionRef = useRef<WsClientMessage | null>(null);
   const pendingMoveRef = useRef<{
     roomId: string;
@@ -112,6 +144,10 @@ export function usePlatformSession() {
   useEffect(() => {
     activeRoomIdRef.current = state.activeRoom?.roomId ?? null;
   }, [state.activeRoom?.roomId]);
+
+  useEffect(() => {
+    activeUnoRoomIdRef.current = state.unoRoom?.roomId ?? null;
+  }, [state.unoRoom?.roomId]);
 
   const clearSocketTimers = useCallback(() => {
     if (reconnectTimerRef.current !== null) {
@@ -264,6 +300,14 @@ export function usePlatformSession() {
         pendingTableInviteTokenRef.current = data.pendingGameInviteToken;
         launchedInviteProcessedRef.current = false;
       }
+      if (
+        typeof data.pendingUnoInviteToken === 'string' &&
+        data.pendingUnoInviteToken &&
+        !pendingUnoInviteTokenRef.current
+      ) {
+        pendingUnoInviteTokenRef.current = data.pendingUnoInviteToken;
+        launchedInviteProcessedRef.current = false;
+      }
       setState((prev) => ({
         ...prev,
         profile: data.profile ?? prev.profile,
@@ -275,6 +319,8 @@ export function usePlatformSession() {
             : prev.onlinePlayers,
         activeRoom:
           data.activeRoom !== undefined ? data.activeRoom : prev.activeRoom,
+        unoRoom:
+          data.activeUnoRoom !== undefined ? data.activeUnoRoom : prev.unoRoom,
         subscriptionStatus:
           data.subscriptionStatus !== undefined
             ? data.subscriptionStatus
@@ -323,6 +369,14 @@ export function usePlatformSession() {
         pendingTableInviteTokenRef.current = data.pendingGameInviteToken;
         launchedInviteProcessedRef.current = false;
       }
+      if (
+        typeof data.pendingUnoInviteToken === 'string' &&
+        data.pendingUnoInviteToken &&
+        !pendingUnoInviteTokenRef.current
+      ) {
+        pendingUnoInviteTokenRef.current = data.pendingUnoInviteToken;
+        launchedInviteProcessedRef.current = false;
+      }
       setState((prev) => ({
         ...prev,
         authError: null,
@@ -333,6 +387,8 @@ export function usePlatformSession() {
         onlinePlayers: data.onlinePlayers ?? prev.onlinePlayers,
         activeRoom:
           data.activeRoom !== undefined ? data.activeRoom : prev.activeRoom,
+        unoRoom:
+          data.activeUnoRoom !== undefined ? data.activeUnoRoom : prev.unoRoom,
         subscriptionStatus:
           data.subscriptionStatus !== undefined
             ? data.subscriptionStatus
@@ -438,6 +494,22 @@ export function usePlatformSession() {
           ws.send(JSON.stringify({ type: 'JOIN_MATCHMAKING' }));
         }
 
+        if (activeUnoRoomIdRef.current) {
+          ws.send(
+            JSON.stringify({
+              type: 'UNO_REJOIN_ROOM',
+              roomId: activeUnoRoomIdRef.current,
+            }),
+          );
+        } else if (wasSearchingUnoRef.current && !pendingActionRef.current) {
+          ws.send(
+            JSON.stringify({
+              type: 'UNO_JOIN_MATCHMAKING',
+              playerCount: wasSearchingUnoRef.current,
+            }),
+          );
+        }
+
         if (pendingActionRef.current) {
           const action = pendingActionRef.current;
           pendingActionRef.current = null;
@@ -514,6 +586,53 @@ export function usePlatformSession() {
                 ...prev,
                 activeRoom:
                   prev.activeRoom?.roomId === msg.roomId ? null : prev.activeRoom,
+              }));
+              break;
+
+            case 'SOZ_GAME_STATE':
+              setState((prev) => ({ ...prev, activeSozRoom: msg.room }));
+              window.dispatchEvent(
+                new CustomEvent('playx:soz-state', { detail: msg.room }),
+              );
+              break;
+
+            case 'UNO_MATCHMAKING_STATUS':
+              wasSearchingUnoRef.current = msg.status.searching
+                ? msg.status.playerCount
+                : null;
+              setState((prev) => ({ ...prev, unoMatchmaking: msg.status }));
+              break;
+
+            case 'UNO_ROOM_STATE':
+              wasSearchingUnoRef.current = null;
+              setState((prev) => ({
+                ...prev,
+                unoMatchmaking: {
+                  searching: false,
+                  playerCount: null,
+                  foundCount: 0,
+                  targetCount: null,
+                },
+                roomError: null,
+                unoRoom: msg.room,
+              }));
+              break;
+
+            case 'UNO_ROOM_CANCELLED':
+              setState((prev) => ({
+                ...prev,
+                unoRoom:
+                  prev.unoRoom?.roomId === msg.roomId ? null : prev.unoRoom,
+                roomError: msg.reason ? msg.reason : prev.roomError,
+              }));
+              break;
+
+            case 'UNO_STATS_SYNC':
+              setState((prev) => ({
+                ...prev,
+                profile: prev.profile
+                  ? { ...prev.profile, unoStats: msg.stats }
+                  : prev.profile,
               }));
               break;
 
@@ -622,6 +741,12 @@ export function usePlatformSession() {
           ...prev,
           wsConnected: false,
           searchingMatch: false,
+          unoMatchmaking: {
+            searching: false,
+            playerCount: null,
+            foundCount: 0,
+            targetCount: null,
+          },
         }));
 
         if (!didOpen) {
@@ -695,6 +820,14 @@ export function usePlatformSession() {
               }),
             );
           }
+          if (activeUnoRoomIdRef.current) {
+            ws.send(
+              JSON.stringify({
+                type: 'UNO_REJOIN_ROOM',
+                roomId: activeUnoRoomIdRef.current,
+              }),
+            );
+          }
         } catch {
           connectWebSocket(token, true);
         }
@@ -745,6 +878,14 @@ export function usePlatformSession() {
           pendingTableInviteTokenRef.current = data.pendingGameInviteToken;
           launchedInviteProcessedRef.current = false;
         }
+        if (
+          typeof data.pendingUnoInviteToken === 'string' &&
+          data.pendingUnoInviteToken &&
+          !pendingUnoInviteTokenRef.current
+        ) {
+          pendingUnoInviteTokenRef.current = data.pendingUnoInviteToken;
+          launchedInviteProcessedRef.current = false;
+        }
         setState((prev) => ({
           ...prev,
           ready: true,
@@ -755,6 +896,7 @@ export function usePlatformSession() {
           history: data.history ?? [],
           onlinePlayers: data.onlinePlayers ?? 1,
           activeRoom: data.activeRoom ?? null,
+          unoRoom: data.activeUnoRoom ?? null,
           subscriptionStatus: data.subscriptionStatus ?? null,
           friendsCount: data.friendsCount ?? 0,
           pendingRequestsCount: data.pendingRequestsCount ?? 0,
@@ -1225,6 +1367,200 @@ export function usePlatformSession() {
     }
   }, []);
 
+  // UNO Client Actions
+  const createUnoFriendsRoom = useCallback(
+    (playerCount: UnoPlayerCount) => {
+      setState((prev) => ({ ...prev, roomError: null }));
+      queueOrSendAction({ type: 'UNO_CREATE_FRIENDS_ROOM', playerCount });
+    },
+    [queueOrSendAction],
+  );
+
+  const joinUnoFriendsRoom = useCallback(
+    (params: { roomCode?: string; inviteToken?: string }) => {
+      setState((prev) => ({ ...prev, roomError: null }));
+      queueOrSendAction({ type: 'UNO_JOIN_FRIENDS_ROOM', ...params });
+    },
+    [queueOrSendAction],
+  );
+
+  const startUnoFriendsGame = useCallback(
+    (roomId: string) => {
+      setState((prev) => ({ ...prev, roomError: null }));
+      sendWs({ type: 'UNO_START_FRIENDS_GAME', roomId });
+    },
+    [sendWs],
+  );
+
+  const cancelUnoRoom = useCallback(
+    (roomId: string) => {
+      sendWs({ type: 'UNO_CANCEL_ROOM', roomId });
+      setState((prev) => ({ ...prev, unoRoom: null, roomError: null }));
+    },
+    [sendWs],
+  );
+
+  const joinUnoMatchmaking = useCallback(
+    (playerCount: UnoPlayerCount) => {
+      wasSearchingUnoRef.current = playerCount;
+      setState((prev) => ({
+        ...prev,
+        roomError: null,
+        unoMatchmaking: {
+          searching: true,
+          playerCount,
+          foundCount: 1,
+          targetCount: playerCount,
+        },
+      }));
+      queueOrSendAction({ type: 'UNO_JOIN_MATCHMAKING', playerCount });
+    },
+    [queueOrSendAction],
+  );
+
+  const leaveUnoMatchmaking = useCallback(() => {
+    wasSearchingUnoRef.current = null;
+    pendingActionRef.current = null;
+    sendWs({ type: 'UNO_LEAVE_MATCHMAKING' });
+    setState((prev) => ({
+      ...prev,
+      unoMatchmaking: {
+        searching: false,
+        playerCount: null,
+        foundCount: 0,
+        targetCount: null,
+      },
+    }));
+  }, [sendWs]);
+
+  const createUnoBotGame = useCallback(
+    (playerCount: UnoPlayerCount, difficulty: UnoBotDifficulty) => {
+      setState((prev) => ({ ...prev, roomError: null }));
+      queueOrSendAction({
+        type: 'UNO_CREATE_BOT_GAME',
+        playerCount,
+        difficulty,
+      });
+    },
+    [queueOrSendAction],
+  );
+
+  const leaveUnoRoom = useCallback(
+    (roomId: string) => {
+      sendWs({ type: 'UNO_LEAVE_ROOM', roomId });
+      setState((prev) => ({ ...prev, unoRoom: null, roomError: null }));
+    },
+    [sendWs],
+  );
+
+  const clearUnoRoomLocally = useCallback(() => {
+    setState((prev) => ({ ...prev, unoRoom: null, roomError: null }));
+  }, []);
+
+  const playUnoCard = useCallback(
+    (
+      roomId: string,
+      cardId: string,
+      chosenColor?: UnoColor,
+      expectedTurnSeq?: number,
+    ) => {
+      sendWs({
+        type: 'UNO_PLAY_CARD',
+        roomId,
+        cardId,
+        chosenColor,
+        expectedTurnSeq,
+      });
+    },
+    [sendWs],
+  );
+
+  const drawUnoCard = useCallback(
+    (roomId: string, expectedTurnSeq?: number) => {
+      sendWs({ type: 'UNO_DRAW_CARD', roomId, expectedTurnSeq });
+    },
+    [sendWs],
+  );
+
+  const passUnoTurn = useCallback(
+    (roomId: string, expectedTurnSeq?: number) => {
+      sendWs({ type: 'UNO_PASS_TURN', roomId, expectedTurnSeq });
+    },
+    [sendWs],
+  );
+
+  const callUno = useCallback(
+    (roomId: string) => {
+      sendWs({ type: 'UNO_CALL_UNO', roomId });
+    },
+    [sendWs],
+  );
+
+  const catchUno = useCallback(
+    (roomId: string, targetSeat: number) => {
+      sendWs({ type: 'UNO_CATCH_UNO', roomId, targetSeat });
+    },
+    [sendWs],
+  );
+
+  const respondWild4Challenge = useCallback(
+    (roomId: string, challenge: boolean) => {
+      sendWs({ type: 'UNO_RESPOND_WILD4', roomId, challenge });
+    },
+    [sendWs],
+  );
+
+  const offerUnoRematch = useCallback(
+    (roomId: string) => {
+      sendWs({ type: 'UNO_OFFER_REMATCH', roomId });
+    },
+    [sendWs],
+  );
+
+  const challengeFriendToUno = useCallback(
+    (targetPlayerId: string, playerCount: UnoPlayerCount) => {
+      setState((prev) => ({ ...prev, roomError: null }));
+      queueOrSendAction({
+        type: 'UNO_CHALLENGE_FRIEND',
+        targetPlayerId,
+        playerCount,
+      });
+    },
+    [queueOrSendAction],
+  );
+
+  const fetchUnoLeaderboard = useCallback(async () => {
+    const token = tokenRef.current;
+    if (!token) return;
+    setState((prev) => ({
+      ...prev,
+      unoLeaderboardLoading: true,
+      unoLeaderboardError: null,
+    }));
+    try {
+      const res = await fetch('/api/uno/leaderboard', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        throw new Error('Не удалось загрузить рейтинг UNO');
+      }
+      const data = (await res.json()) as UnoLeaderboardResponse;
+      setState((prev) => ({
+        ...prev,
+        unoLeaderboard: data,
+        unoLeaderboardLoading: false,
+        unoLeaderboardError: null,
+      }));
+    } catch (err) {
+      setState((prev) => ({
+        ...prev,
+        unoLeaderboardLoading: false,
+        unoLeaderboardError:
+          err instanceof Error ? err.message : 'Ошибка загрузки рейтинга UNO',
+      }));
+    }
+  }, []);
+
   const subscriptionBlocked = Boolean(
     state.subscriptionStatus &&
       state.subscriptionStatus.enabled &&
@@ -1238,6 +1574,14 @@ export function usePlatformSession() {
       subscriptionBlocked ||
       launchedInviteProcessedRef.current
     ) {
+      return;
+    }
+
+    const unoInvite = pendingUnoInviteTokenRef.current;
+    if (unoInvite) {
+      pendingUnoInviteTokenRef.current = null;
+      launchedInviteProcessedRef.current = true;
+      sendWs({ type: 'UNO_JOIN_FRIENDS_ROOM', inviteToken: unoInvite });
       return;
     }
 
@@ -1258,6 +1602,21 @@ export function usePlatformSession() {
 
     launchedInviteProcessedRef.current = true;
   }, [state.ready, state.wsConnected, subscriptionBlocked, sendWs]);
+
+  useEffect(() => {
+    const onWatch = (evt: Event) => {
+      const gameId = (evt as CustomEvent<{ gameId: string | null }>).detail?.gameId;
+      if (gameId) {
+        sendWs({ type: 'WATCH_SOZ_GAME', gameId });
+      } else {
+        sendWs({ type: 'UNWATCH_SOZ_GAME' });
+      }
+    };
+    window.addEventListener('playx:soz-watch', onWatch);
+    return () => {
+      window.removeEventListener('playx:soz-watch', onWatch);
+    };
+  }, [sendWs]);
 
   return {
     ...state,
@@ -1289,5 +1648,24 @@ export function usePlatformSession() {
     fetchNotifications,
     markNotificationsRead,
     updateProfile,
+    // UNO Actions
+    createUnoFriendsRoom,
+    joinUnoFriendsRoom,
+    startUnoFriendsGame,
+    cancelUnoRoom,
+    joinUnoMatchmaking,
+    leaveUnoMatchmaking,
+    createUnoBotGame,
+    leaveUnoRoom,
+    clearUnoRoomLocally,
+    playUnoCard,
+    drawUnoCard,
+    passUnoTurn,
+    callUno,
+    catchUno,
+    respondWild4Challenge,
+    offerUnoRematch,
+    challengeFriendToUno,
+    fetchUnoLeaderboard,
   };
 }

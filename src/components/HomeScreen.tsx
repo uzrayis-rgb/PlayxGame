@@ -31,6 +31,7 @@ import { PlayerAvatar } from './PlayerAvatar';
 import { TopLeaderboard } from './TopLeaderboard';
 import { MafiaGuideModal } from './MafiaGuideModal';
 import { HiddenWordGuideModal } from './HiddenWordGuideModal';
+import { UnoCardIcon } from '../games/uno/UnoCardView';
 import { triggerHaptic } from '../services/telegram';
 import type { MainTabId } from './BottomNav';
 
@@ -49,6 +50,7 @@ interface HomeScreenProps {
   onJoinPrivateRoom: (roomCode: string) => void;
   onChallengeFriend: (targetPlayerId: string) => void;
   onStartLocalOrBot: (mode: 'bot' | 'local', difficulty: CheckersDifficulty) => void;
+  onOpenUnoLobby: () => void;
   onNavigateTab: (tab: MainTabId) => void;
 }
 
@@ -96,6 +98,7 @@ export function HomeScreen({
   onJoinPrivateRoom,
   onChallengeFriend,
   onStartLocalOrBot,
+  onOpenUnoLobby,
   onNavigateTab,
 }: HomeScreenProps) {
   const [selectedMode, setSelectedMode] =
@@ -627,16 +630,19 @@ export function HomeScreen({
             </div>
           </button>
 
-          {/* Mafia & Expansion Modules */}
+          {/* Mafia, Hidden Word, UNO & Expansion Modules */}
           {otherGames.map((game) => {
             const isPlayable = game.status === 'playable';
+            const isUno = game.id === 'uno';
             return (
               <button
                 key={game.id}
                 type="button"
                 onClick={() => {
                   triggerHaptic('tap');
-                  if (game.id === 'mafia') {
+                  if (game.id === 'uno') {
+                    onOpenUnoLobby();
+                  } else if (game.id === 'mafia') {
                     setMafiaModalOpen(true);
                   } else if (game.id === 'hidden_word') {
                     setHiddenWordModalOpen(true);
@@ -645,19 +651,30 @@ export function HomeScreen({
                   }
                 }}
                 className={`group flex flex-col overflow-hidden rounded-2xl border bg-[#12131a] text-left transition-transform active:scale-[0.99] ${
-                  isPlayable
-                    ? 'border-violet-500/35 hover:border-violet-400/60'
-                    : 'border-white/10 hover:border-white/20'
+                  isUno
+                    ? 'border-indigo-400/50 hover:border-violet-400'
+                    : isPlayable
+                      ? 'border-violet-500/35 hover:border-violet-400/60'
+                      : 'border-white/10 hover:border-white/20'
                 }`}
               >
                 <div className="relative aspect-[16/9] w-full overflow-hidden">
                   <GameCover game={game} />
                   <div className="absolute inset-0 bg-gradient-to-t from-[#12131a] via-black/30 to-transparent" />
+                  {isUno && (
+                    <div className="absolute top-3 left-3">
+                      <UnoCardIcon className="h-9 w-9 drop-shadow-lg" />
+                    </div>
+                  )}
                   <div className="absolute bottom-3 left-4 right-4 flex items-center justify-between text-white">
                     <span className="font-display text-lg font-bold">
                       {game.title}
                     </span>
-                    {isPlayable ? (
+                    {isUno ? (
+                      <span className="text-xs font-extrabold text-amber-300">
+                        ИГРАТЬ · 2–4
+                      </span>
+                    ) : isPlayable ? (
                       <span className="text-xs font-semibold text-violet-300">
                         В ГРУППЕ
                       </span>
@@ -682,7 +699,7 @@ export function HomeScreen({
                         isPlayable ? 'text-violet-400' : 'text-slate-300'
                       }`}
                     >
-                      {isPlayable ? 'Запустить' : 'Подробнее'}{' '}
+                      {isUno ? 'Играть' : isPlayable ? 'Запустить' : 'Подробнее'}{' '}
                       <ChevronRight className="h-3.5 w-3.5" />
                     </span>
                   </div>

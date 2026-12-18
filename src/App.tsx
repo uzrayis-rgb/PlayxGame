@@ -16,6 +16,9 @@ import {
   CheckersModule,
   type LocalArenaConfig,
 } from './games/checkers/CheckersModule';
+import { UnoLobbyModal } from './games/uno/UnoLobbyModal';
+import { UnoTableArena } from './games/uno/UnoTableArena';
+import { UnoCardIcon } from './games/uno/UnoCardView';
 import { usePlatformSession } from './platform/usePlatformSession';
 import { setAudioEnabled } from './services/sound';
 import {
@@ -54,6 +57,7 @@ export default function App() {
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [adminModalOpen, setAdminModalOpen] = useState(false);
+  const [unoModalOpen, setUnoModalOpen] = useState(false);
   const [openEditProfileSignal, setOpenEditProfileSignal] = useState(false);
 
   useEffect(() => {
@@ -104,6 +108,12 @@ export default function App() {
     session.refreshProfileAndHistory();
   }, [session.refreshProfileAndHistory]);
 
+  const handleExitUnoToHome = useCallback(() => {
+    session.clearUnoRoomLocally();
+    session.refreshProfileAndHistory();
+    setActiveTab('home');
+  }, [session.clearUnoRoomLocally, session.refreshProfileAndHistory]);
+
   const handleSelectTab = useCallback(
     (tab: MainTabId) => {
       setActiveTab(tab);
@@ -128,12 +138,20 @@ export default function App() {
   }, [session.fetchNotifications]);
 
   const handleAcceptGameInvite = useCallback(
-    (roomCode: string, notificationId: string) => {
+    (roomCode: string, notificationId: string, unoInviteToken?: string) => {
       session.markNotificationsRead(notificationId);
       setNotificationsOpen(false);
-      session.joinPrivateRoom(roomCode);
+      if (unoInviteToken) {
+        session.joinUnoFriendsRoom({ inviteToken: unoInviteToken });
+      } else {
+        session.joinPrivateRoom(roomCode);
+      }
     },
-    [session.joinPrivateRoom, session.markNotificationsRead],
+    [
+      session.joinPrivateRoom,
+      session.joinUnoFriendsRoom,
+      session.markNotificationsRead,
+    ],
   );
 
   const handleOpenEditProfileFromSettings = useCallback(() => {
@@ -148,10 +166,12 @@ export default function App() {
   );
 
   const isInGame =
-    !subscriptionBlocked && Boolean(session.activeRoom || localArenaConfig);
+    !subscriptionBlocked &&
+    Boolean(session.activeRoom || session.unoRoom || localArenaConfig);
   const showBackButton =
     !isInGame &&
     (adminModalOpen ||
+      unoModalOpen ||
       notificationsOpen ||
       settingsOpen ||
       (!subscriptionBlocked && activeTab !== 'home'));
@@ -159,6 +179,8 @@ export default function App() {
   useTelegramBackButton(showBackButton, () => {
     if (adminModalOpen) {
       setAdminModalOpen(false);
+    } else if (unoModalOpen) {
+      setUnoModalOpen(false);
     } else if (notificationsOpen) {
       setNotificationsOpen(false);
     } else if (settingsOpen) {
@@ -220,6 +242,31 @@ export default function App() {
         onLeaveOnlineRoom={session.leaveRoom}
         onProfileSyncFromBot={session.applyServerProfileSync}
         onExitToHome={handleExitOnlineToHome}
+      />
+    );
+  }
+
+  // Active UNO Multiplayer / Friends / Bot Room
+  if (session.unoRoom && session.profile) {
+    return (
+      <UnoTableArena
+        room={session.unoRoom}
+        currentPlayerId={session.profile.playerId}
+        wsConnected={session.wsConnected}
+        roomError={session.roomError}
+        soundEnabled={soundEnabled}
+        onToggleSound={handleToggleSound}
+        onStartFriendsGame={session.startUnoFriendsGame}
+        onCancelRoom={session.cancelUnoRoom}
+        onLeaveRoom={session.leaveUnoRoom}
+        onPlayCard={session.playUnoCard}
+        onDrawCard={session.drawUnoCard}
+        onPassTurn={session.passUnoTurn}
+        onCallUno={session.callUno}
+        onCatchUno={session.catchUno}
+        onRespondWild4Challenge={session.respondWild4Challenge}
+        onOfferRematch={session.offerUnoRematch}
+        onExitToHome={handleExitUnoToHome}
       />
     );
   }
@@ -303,6 +350,7 @@ export default function App() {
           onJoinPrivateRoom={session.joinPrivateRoom}
           onChallengeFriend={session.challengeFriend}
           onStartLocalOrBot={handleStartLocalOrBot}
+          onOpenUnoLobby={() => setUnoModalOpen(true)}
           onNavigateTab={handleSelectTab}
         />
       )}
@@ -315,6 +363,7 @@ export default function App() {
           onJoinMatchmaking={session.joinRandomMatchmaking}
           onCreatePrivateRoom={session.createPrivateRoom}
           onStartLocalOrBot={handleStartLocalOrBot}
+          onOpenUnoLobby={() => setUnoModalOpen(true)}
         />
       )}
 
@@ -324,8 +373,12 @@ export default function App() {
           leaderboardByCategory={session.leaderboardByCategory}
           loading={session.leaderboardLoading}
           error={session.leaderboardError}
+          unoLeaderboard={session.unoLeaderboard}
+          unoLoading={session.unoLeaderboardLoading}
+          unoError={session.unoLeaderboardError}
           wsConnected={session.wsConnected}
           onFetchLeaderboard={session.fetchLeaderboard}
+          onFetchUnoLeaderboard={session.fetchUnoLeaderboard}
           onChallengeFriend={session.challengeFriend}
           onOpenFriendsSearch={() => handleSelectTab('friends')}
         />
@@ -367,7 +420,7 @@ export default function App() {
         onSelectTab={handleSelectTab}
       />
 
-      {/* Global Matchmaking Overlay */}
+      {/* Global Checkers Matchmaking Overlay */}
       {session.searchingMatch && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
@@ -410,6 +463,53 @@ export default function App() {
         </div>
       )}
 
+      {/* Global UNO Matchmaking Overlay */}
+      {session.unoMatchmaking.searching && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="uno-matchmaking-title"
+        >
+          <div className="animate-modal-enter w-full max-w-sm rounded-3xl border border-indigo-400/35 bg-[#12131a] p-7 text-center shadow-2xl">
+            <div className="relative mx-auto flex h-20 w-20 items-center justify-center">
+              <span
+                className="absolute inset-0 animate-ping rounded-full bg-indigo-500/25"
+                aria-hidden="true"
+              />
+              <div className="relative flex h-16 w-16 items-center justify-center rounded-2xl bg-[#191b29] ring-1 ring-indigo-400/40 shadow-lg">
+                <UnoCardIcon className="h-10 w-10" />
+              </div>
+            </div>
+
+            <h2
+              id="uno-matchmaking-title"
+              className="font-display mt-5 text-xl font-extrabold text-white"
+            >
+              Поиск игроков UNO...
+            </h2>
+            <p className="font-mono-tabular mt-2 text-sm font-bold text-indigo-300">
+              Найдено игроков: {session.unoMatchmaking.foundCount} /{' '}
+              {session.unoMatchmaking.targetCount ?? session.unoMatchmaking.playerCount ?? 4}
+            </p>
+            <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
+              Как только соберутся все участники, стол UNO откроется автоматически.
+            </p>
+
+            <button
+              type="button"
+              onClick={() => {
+                triggerHaptic('selection');
+                session.leaveUnoMatchmaking();
+              }}
+              className="mt-6 flex min-h-[48px] w-full items-center justify-center rounded-xl border border-white/15 bg-[#191b24] text-sm font-semibold text-white transition-colors hover:bg-white/10 active:scale-[0.98]"
+            >
+              Отменить поиск
+            </button>
+          </div>
+        </div>
+      )}
+
       <NotificationsModal
         open={notificationsOpen}
         notifications={session.notifications}
@@ -442,6 +542,22 @@ export default function App() {
             session.refreshReferralCompetition(),
           ]);
         }}
+      />
+
+      <UnoLobbyModal
+        open={unoModalOpen}
+        wsConnected={session.wsConnected}
+        friends={session.friends}
+        roomError={session.roomError}
+        onClearError={session.clearRoomError}
+        onClose={() => setUnoModalOpen(false)}
+        onCreateFriendsRoom={session.createUnoFriendsRoom}
+        onJoinFriendsRoom={(roomCode) =>
+          session.joinUnoFriendsRoom({ roomCode })
+        }
+        onChallengeFriend={session.challengeFriendToUno}
+        onJoinMatchmaking={session.joinUnoMatchmaking}
+        onCreateBotGame={session.createUnoBotGame}
       />
 
       <WelcomeModal

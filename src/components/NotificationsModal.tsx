@@ -18,7 +18,11 @@ interface NotificationsModalProps {
   onClose: () => void;
   onMarkAllRead: () => void;
   onRespondFriendRequest: (requestId: string, accept: boolean) => Promise<void>;
-  onAcceptGameInvite: (roomCode: string, notificationId: string) => void;
+  onAcceptGameInvite: (
+    roomCode: string,
+    notificationId: string,
+    unoInviteToken?: string,
+  ) => void;
 }
 
 export function NotificationsModal({
@@ -212,21 +216,30 @@ export function NotificationsModal({
                             </div>
                           )}
 
-                        {n.type === 'game_invite' && n.data?.roomCode && (
-                          <div className="mt-3">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                triggerHaptic('move');
-                                onAcceptGameInvite(n.data!.roomCode!, n.id);
-                              }}
-                              className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl bg-violet-600 px-4 text-xs font-bold text-white hover:bg-violet-500"
-                            >
-                              <Swords className="h-3.5 w-3.5" />
-                              <span>Принять вызов ({n.data.roomCode})</span>
-                            </button>
-                          </div>
-                        )}
+                        {n.type === 'game_invite' &&
+                          (n.data?.roomCode || n.data?.unoInviteToken) && (
+                            <div className="mt-3">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  triggerHaptic('move');
+                                  onAcceptGameInvite(
+                                    n.data?.roomCode ?? '',
+                                    n.id,
+                                    n.data?.unoInviteToken,
+                                  );
+                                }}
+                                className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl bg-violet-600 px-4 text-xs font-bold text-white hover:bg-violet-500"
+                              >
+                                <Swords className="h-3.5 w-3.5" />
+                                <span>
+                                  {n.data?.unoInviteToken
+                                    ? `Принять вызов в UNO (${n.data.roomCode ?? 'Комната'})`
+                                    : `Принять вызов (${n.data?.roomCode})`}
+                                </span>
+                              </button>
+                            </div>
+                          )}
                       </div>
                     </div>
                   </div>

@@ -10,12 +10,15 @@ import {
   markBotPmUserStarted,
   normalizeGameInviteToken,
   normalizeReferralCodeInput,
+  normalizeUnoInviteToken,
   recordPendingTelegramReferral,
   recordPendingTelegramTableInvite,
+  recordPendingTelegramUnoInvite,
   recordPlayerSubscriptionVerification,
   setResolvedBotUsername,
 } from './db.ts';
 import { getLiveTableStatusForInvite } from './multiplayer.ts';
+import { getLiveUnoTableStatusForInvite } from './unoManager.ts';
 import {
   handleMafiaCallbackQuery,
   handleMafiaPrivateStartCommand,
@@ -384,7 +387,11 @@ export async function handleTelegramWebhookUpdate(
   }
 
   const gameInviteToken = normalizeGameInviteToken(rawStartParam);
-  const parsedRef = gameInviteToken ? null : normalizeReferralCodeInput(rawStartParam);
+  const unoInviteToken = normalizeUnoInviteToken(rawStartParam);
+  const parsedRef =
+    gameInviteToken || unoInviteToken
+      ? null
+      : normalizeReferralCodeInput(rawStartParam);
 
   let referralRecorded = false;
   if (parsedRef) {
@@ -409,6 +416,91 @@ export async function handleTelegramWebhookUpdate(
     .replace(/\/+$/, '');
 
   const hasHttpsMiniApp = /^https:\/\/[^\s]+$/i.test(configuredAppUrl);
+
+  if (unoInviteToken) {
+    const unoStatus = await getLiveUnoTableStatusForInvite(unoInviteToken);
+    const tgPlayerId = `tg_${msg.from.id}`;
+    const alreadyMember = Boolean(unoStatus?.joinedPlayerIds.includes(tgPlayerId));
+    const canJoin = Boolean(
+      unoStatus &&
+        ((unoStatus.status === 'waiting' &&
+          unoStatus.joinedCount < unoStatus.targetPlayerCount) ||
+          alreadyMember),
+    );
+
+    if (canJoin && unoStatus) {
+      await recordPendingTelegramUnoInvite({
+        telegramId: msg.from.id,
+        tableId: unoStatus.tableId,
+        inviteToken: unoStatus.inviteToken,
+      });
+
+      const unoMiniAppUrl = hasHttpsMiniApp
+        ? `${configuredAppUrl}?startapp=${encodeURIComponent(unoStatus.inviteToken)}`
+        : null;
+
+      const body: Record<string, unknown> = {
+        chat_id: msg.chat.id,
+        text: [
+          `👋 Привет, ${firstName}!`,
+          `🃏 Вас пригласили за стол UNO PLAYX GAME (${unoStatus.joinedCount}/${unoStatus.targetPlayerCount} игроков · код: ${unoStatus.roomCode}).`,
+          'Нажмите кнопку ниже, чтобы сразу открыть Mini App и войти в комнату!',
+        ].join('\n\n'),
+      };
+
+      if (unoMiniAppUrl) {
+        body.reply_markup = {
+          inline_keyboard: [
+            [
+              {
+                text: '🃏 Войти за стол UNO',
+                web_app: { url: unoMiniAppUrl },
+              },
+            ],
+          ],
+        };
+      }
+
+      await callTelegramBotApi(botToken, 'sendMessage', body, true).catch(() => {});
+      return;
+    }
+
+    let unavailableReason = '❌ Стол UNO не найден или срок приглашения истёк.';
+    if (unoStatus?.status === 'finished') {
+      unavailableReason = '🏁 Эта партия UNO уже завершена.';
+    } else if (unoStatus?.status === 'cancelled') {
+      unavailableReason = '🚫 Создатель комнаты UNO отменил игру.';
+    } else if (unoStatus?.status === 'expired') {
+      unavailableReason = '⌛ Срок действия приглашения в UNO истёк.';
+    } else if (unoStatus) {
+      unavailableReason = `👥 Стол UNO уже заполнен (${unoStatus.targetPlayerCount}/${unoStatus.targetPlayerCount} игроков).`;
+    }
+
+    const fallbackBody: Record<string, unknown> = {
+      chat_id: msg.chat.id,
+      text: [
+        `👋 Привет, ${firstName}!`,
+        unavailableReason,
+        'Вы можете открыть PLAYX GAME и создать свой стол UNO на 2, 3 или 4 игрока.',
+      ].join('\n\n'),
+    };
+    if (hasHttpsMiniApp) {
+      fallbackBody.reply_markup = {
+        inline_keyboard: [
+          [
+            {
+              text: '🎮 Открыть PLAYX GAME',
+              web_app: { url: configuredAppUrl },
+            },
+          ],
+        ],
+      };
+    }
+    await callTelegramBotApi(botToken, 'sendMessage', fallbackBody, true).catch(
+      () => {},
+    );
+    return;
+  }
 
   if (gameInviteToken) {
     const tableStatus = await getLiveTableStatusForInvite(gameInviteToken);

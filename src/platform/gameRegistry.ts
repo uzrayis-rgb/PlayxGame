@@ -1,6 +1,7 @@
 import type { GameModuleId, GameModuleStatus } from '../shared/types';
 import mafiaCoverImg from '../assets/images/mafia_telegram_cover_1797499961454.jpg';
 import hiddenWordCoverImg from '../assets/images/hidden_word_cover_1797501992488.jpg';
+import unoCoverImg from '../assets/images/game_cover_uno_1797368693331.jpg';
 
 export interface PlatformGameDefinition {
   id: GameModuleId;
@@ -71,13 +72,13 @@ export const PLATFORM_GAMES: PlatformGameDefinition[] = [
   {
     id: 'uno',
     title: 'UNO',
-    tagline: 'Многопользовательская карточная арена',
+    tagline: 'Классическая карточная игра · 2–4 игрока',
     description:
-      'Динамичные партии на 2–4 игрока с активными картами, сменой цвета и рейтинговыми столами.',
+      'Играйте в UNO с друзьями, со случайными соперниками или против ботов на 2, 3 или 4 игрока со всеми специальными картами.',
     playersLabel: '2–4 игрока',
     durationLabel: '5–8 мин.',
-    status: 'coming_soon',
-    coverImage: '/src/assets/images/game_cover_uno_1797368693331.jpg',
+    status: 'playable',
+    coverImage: unoCoverImg,
     accentHex: '#6366f1',
     supportsRanked: true,
     supportsPrivateRoom: true,
