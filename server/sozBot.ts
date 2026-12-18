@@ -426,7 +426,7 @@ function buildActiveRoundPayload(
   const text = [
     `🕵️ <b>RAUND #${game.roundNumber} BOSHLANDI!</b>`,
     `🎙 So‘z tushuntiruvchi: ${describerMention}`,
-    '📩 Yashirin so‘z tushuntiruvchiga shaxsiy xabarda yuborildi.\n💬 Qolgan o‘yinchilar, javobingizni guruhga yozing!',
+    `👁 Tushuntiruvchi pastdagi <b>«👁 So'zni ko'rish»</b> tugmasini bosib yashirin so‘zni ko‘radi.\n💬 Qolgan o‘yinchilar, javobingizni guruhga yozing!`,
     `⏱ Raund vaqti: <b>${remainingSec} soniya</b> (tushuntirishni boshlash uchun ${Math.round(SOZ_DESCRIBE_TIMEOUT_MS / 1000)} soniya)`,
     `📊 <b>Hisob jadvali:</b>\n${formatScoreboardLines(players)}`,
   ].join('\n\n');
@@ -435,6 +435,12 @@ function buildActiveRoundPayload(
     text,
     reply_markup: {
       inline_keyboard: [
+        [
+          {
+            text: "👁 So'zni ko'rish",
+            callback_data: `soz:reveal:${game.gameId}:${game.roundNumber}`,
+          },
+        ],
         [
           { text: '⏸ Pauza', callback_data: `soz:pause:${game.gameId}` },
           { text: '⏭ Keyingi o‘yinchi', callback_data: `soz:skip:${game.gameId}` },
@@ -448,111 +454,59 @@ function buildActiveRoundPayload(
   };
 }
 
-async function sendSecretWordPm(params: {
-  player: SozPlayerRecord;
-  word: string;
-  categoryLabel: string;
-  roundNumber: number;
-  chatTitle: string;
-}): Promise<boolean> {
-  const safeChatTitle = escapeHtml(params.chatTitle || 'Telegram guruhi');
-  const text = [
-    `🎯 <b>PLAYX GAME · YASHIRIN SO‘Z</b>`,
-    `📍 Guruh: <b>${safeChatTitle}</b> · Raund #${params.roundNumber}`,
-    `🤫 Sizning yashirin so‘zingiz:\n\n🔑 <b><code>${escapeHtml(params.word.toUpperCase())}</code></b>`,
-    `🏷 Mavzu: <b>${escapeHtml(params.categoryLabel)}</b>`,
-    `⚠️ <b>Qoida:</b>\n• Bu so‘zni yoki uning o‘zagini guruhda yozmang!\n• Faqat ma’nosini tushuntiring — birinchi topgan o‘yinchi +1 ochko oladi va keyingi tushuntiruvchi bo‘ladi!\n• Boshlash uchun ${Math.round(SOZ_DESCRIBE_TIMEOUT_MS / 1000)} soniya, jami ${Math.round(SOZ_ROUND_DURATION_MS / 1000)} soniya vaqtingiz bor.`,
-  ].join('\n\n');
-
-  const res = await activeTransport
-    .callApi('sendMessage', {
-      chat_id: params.player.telegramId,
-      text,
-      parse_mode: 'HTML',
+async function clearRoundMessageButtons(
+  chatId: number,
+  messageId: number | null,
+): Promise<void> {
+  if (!messageId) return;
+  await activeTransport
+    .callApi('editMessageReplyMarkup', {
+      chat_id: chatId,
+      message_id: messageId,
+      reply_markup: { inline_keyboard: [] },
     })
-    .catch(() => ({ ok: false }));
-  return Boolean(res.ok);
+    .catch(() => {});
 }
 
 /**
- * Picks a reachable active player for the next secret word (preferring preferredId),
- * delivers the secret word privately in PM, and returns the selected player & word.
+ * Selects the next active describer (preferring winner if specified) and picks
+ * a non-repeating Uzbek secret word without sending any DM or group message.
  */
-async function prepareDescriberWithPmDelivery(params: {
-  chatId: number;
-  chatTitle: string;
-  roundNumber: number;
+function selectNextDescriberAndWord(params: {
   activePlayers: SozPlayerRecord[];
   preferredTelegramId?: number | null;
   excludeTelegramId?: number | null;
   usedWords: string[];
-}): Promise<{
+}): {
   player: SozPlayerRecord;
   word: string;
   categoryLabel: string;
-} | null> {
+} | null {
   if (params.activePlayers.length === 0) return null;
 
-  // Build candidate priority order
-  const ordered: SozPlayerRecord[] = [];
+  let chosen: SozPlayerRecord | undefined;
   if (params.preferredTelegramId) {
-    const pref = params.activePlayers.find(
+    chosen = params.activePlayers.find(
       (p) => p.telegramId === params.preferredTelegramId,
     );
-    if (pref) ordered.push(pref);
   }
 
-  const remaining = params.activePlayers.filter(
-    (p) => p.telegramId !== params.preferredTelegramId,
-  );
-  // Shuffle remaining uniformly via CSPRNG
-  for (let i = remaining.length - 1; i > 0; i--) {
-    const j = crypto.randomInt(0, i + 1);
-    const tmp = remaining[i];
-    remaining[i] = remaining[j];
-    remaining[j] = tmp;
+  if (!chosen) {
+    const pool = params.activePlayers.filter(
+      (p) => p.telegramId !== params.excludeTelegramId,
+    );
+    const candidates = pool.length > 0 ? pool : params.activePlayers;
+    chosen = candidates[crypto.randomInt(0, candidates.length)];
   }
 
-  // Push non-excluded players before excluded player (so excluded player goes last unless alone)
-  const nonExcluded = remaining.filter(
-    (p) => p.telegramId !== params.excludeTelegramId,
-  );
-  const excluded = remaining.filter(
-    (p) => p.telegramId === params.excludeTelegramId,
-  );
-  ordered.push(...nonExcluded, ...excluded);
+  if (!chosen) return null;
 
   const wordEntry = pickNextSozWord(params.usedWords);
-
-  for (const candidate of ordered) {
-    const delivered = await sendSecretWordPm({
-      player: candidate,
-      word: wordEntry.word,
-      categoryLabel: wordEntry.categoryLabel,
-      roundNumber: params.roundNumber,
-      chatTitle: params.chatTitle,
-    });
-    if (delivered) {
-      return {
-        player: candidate,
-        word: wordEntry.word,
-        categoryLabel: wordEntry.categoryLabel,
-      };
-    }
-
-    const startUrl = buildBotStartUrl(`soz_${params.chatId}`);
-    await sendGroupMessage(
-      params.chatId,
-      `⚠️ ${formatUzMention(candidate)} shaxsiy chatda botga ruxsat bermagan (yoki botni bloklagan). Shuning uchun maxfiy so‘z boshqa o‘yinchiga yuborilmoqda!`,
-      startUrl
-        ? {
-            inline_keyboard: [[{ text: '🤖 Botga o‘tish (/start)', url: startUrl }]],
-          }
-        : undefined,
-    );
-  }
-
-  return null;
+  return {
+    player: chosen,
+    word: wordEntry.word,
+    categoryLabel: wordEntry.categoryLabel,
+  };
 }
 
 async function finalizeAndAnnounceGame(params: {
@@ -566,6 +520,7 @@ async function finalizeAndAnnounceGame(params: {
     status: params.status,
   });
   if (!res.game || !res.finalized) return;
+  await clearRoundMessageButtons(res.game.chatId, res.game.roundMessageId);
 
   if (params.status === 'cancelled') {
     if (res.game.lobbyMessageId) {
@@ -604,16 +559,10 @@ async function finalizeAndAnnounceGame(params: {
         ? `🏆 <b>G‘oliblar (teng ochko):</b> ${topWinners.map((w) => formatUzMention(w)).join(', ')} — <b>${topScore}</b> ochko!`
         : '🤝 <b>O‘yin yakunlandi!</b> Hech kim ochko to‘plamadi.';
 
-  const revealLast =
-    res.game.secretWord && res.game.roundNumber >= 1
-      ? `🔒 Oxirgi raundning yashirin so‘zi: <b>${escapeHtml(res.game.secretWord)}</b>`
-      : null;
-
   const lines = [
     '🏁 <b>YASHIRIN SO‘Z O‘YINI YAKUNLANDI!</b>',
     params.reasonText,
     winnerLine,
-    revealLast,
     `📊 <b>Yakuniy natijalar (${res.game.roundNumber} ta raund):</b>\n${formatScoreboardLines(res.players)}`,
     '✅ O‘yinchilar statistikasi PLAYX GAME bazasida saqlandi!',
   ].filter(Boolean);
@@ -643,11 +592,7 @@ async function advanceRoundFlow(params: {
     return;
   }
 
-  const nextRoundNumber = params.game.roundNumber + 1;
-  const prepared = await prepareDescriberWithPmDelivery({
-    chatId: params.game.chatId,
-    chatTitle: params.game.chatTitle,
-    roundNumber: nextRoundNumber,
+  const prepared = selectNextDescriberAndWord({
     activePlayers,
     preferredTelegramId: params.preferredNextDescriberId,
     excludeTelegramId: params.excludeDescriberId,
@@ -658,8 +603,7 @@ async function advanceRoundFlow(params: {
     await finalizeAndAnnounceGame({
       gameId: params.game.gameId,
       status: 'finished',
-      reasonText:
-        '⚠️ Hech bir o‘yinchiga shaxsiy xabar orqali maxfiy so‘z yuborib bo‘lmadi. Botda /start bosilganini tekshiring!',
+      reasonText: '⚠️ Keyingi raund uchun faol o‘yinchi topilmadi.',
     });
     return;
   }
@@ -680,6 +624,8 @@ async function advanceRoundFlow(params: {
   });
 
   if (!adv.advanced || !adv.game) return;
+
+  await clearRoundMessageButtons(adv.game.chatId, adv.game.roundMessageId);
 
   if (params.transitionNotice) {
     await sendGroupMessage(adv.game.chatId, params.transitionNotice);
@@ -713,14 +659,14 @@ async function handleRoundTimeout(
     return;
   }
   const players = await getSozPlayers(gameId);
-  const revealed = game.secretWord ? `«<b>${escapeHtml(game.secretWord)}</b>»` : '';
 
   await advanceRoundFlow({
     game,
     players,
     winnerTelegramId: null,
     excludeDescriberId: game.describerTelegramId,
-    transitionNotice: `⌛ <b>Vaqt tugadi!</b> Hech kim ${revealed} so‘zini topa olmadi. Navbat keyingi o‘yinchiga o‘tadi!`,
+    transitionNotice:
+      '⌛ <b>Vaqt tugadi!</b> Hech kim yashirin so‘zni topa olmadi. Navbat keyingi o‘yinchiga o‘tadi!',
   });
 }
 
@@ -862,7 +808,7 @@ export async function handleSozTextCommand(msg: {
       msg.chat.id,
       [
         '📖 <b>YASHIRIN SO‘Z — QOIDALAR VA BUYRUQLAR</b>',
-        '1️⃣ Guruhda <b>/soz</b> orqali ro‘yxat ochiladi. Kamida 3 ta o‘yinchi yig‘ilishi kerak.\n2️⃣ Qo‘shilish uchun avval botda <b>/start</b> bosing.\n3️⃣ Faqat guruh adminlari <b>«▶️ O‘yinni boshlash»</b> tugmasini bosa oladi.\n4️⃣ Bot tasodifiy bir o‘yinchiga shaxsiy xabarda yashirin so‘z yuboradi.\n5️⃣ U guruhda so‘zning o‘zini aytmasdan tushuntiradi, qolganlar topadi!\n6️⃣ Birinchi to‘g‘ri topgan +1 ochko oladi va keyingi raund tushuntiruvchisiga aylanadi.',
+        '1️⃣ Guruhda <b>/soz</b> orqali ro‘yxat ochiladi. Kamida 3 ta o‘yinchi yig‘ilishi kerak.\n2️⃣ Qo‘shilish uchun avval botda <b>/start</b> bosing.\n3️⃣ Faqat guruh adminlari <b>«▶️ O‘yinni boshlash»</b> tugmasini bosa oladi.\n4️⃣ Tanlangan o‘yinchi guruhdagi <b>«👁 So\'zni ko\'rish»</b> tugmasini bosib maxfiy so‘zni faqat o‘zi ko‘rinadigan oynada bilib oladi.\n5️⃣ U guruhda so‘zning o‘zini aytmasdan tushuntiradi, qolganlar topadi!\n6️⃣ Birinchi to‘g‘ri topgan +1 ochko oladi va keyingi raund tushuntiruvchisiga aylanadi.',
         '⌨️ <b>Buyruqlar:</b>\n• <code>/soz</code> — O‘yin ochish\n• <code>/sozholat</code> — Joriy raund va hisob\n• <code>/soztoxtat</code> — O‘yinni to‘xtatish (admin)',
         'ℹ️ <i>Eslatma: Bot guruhdagi javoblarni o‘qishi uchun uni guruh admini qiling yoki @BotFather da Privacy Mode ni o‘chiring.</i>',
       ].join('\n\n'),
@@ -885,8 +831,10 @@ export async function handleSozTextCommand(msg: {
           );
           if (msgId) await setSozLobbyMessageId(existing.gameId, msgId);
         } else {
+          await clearRoundMessageButtons(existing.chatId, existing.roundMessageId);
           const payload = buildActiveRoundPayload(existing, players);
-          await sendGroupMessage(msg.chat.id, payload.text, payload.reply_markup);
+          const msgId = await sendGroupMessage(msg.chat.id, payload.text, payload.reply_markup);
+          if (msgId) await setSozRoundMessageId(existing.gameId, msgId);
         }
         return true;
       }
@@ -924,8 +872,10 @@ export async function handleSozTextCommand(msg: {
         const payload = buildLobbyPayload(existing, players);
         await sendGroupMessage(msg.chat.id, payload.text, payload.reply_markup);
       } else {
+        await clearRoundMessageButtons(existing.chatId, existing.roundMessageId);
         const payload = buildActiveRoundPayload(existing, players);
-        await sendGroupMessage(msg.chat.id, payload.text, payload.reply_markup);
+        const msgId = await sendGroupMessage(msg.chat.id, payload.text, payload.reply_markup);
+        if (msgId) await setSozRoundMessageId(existing.gameId, msgId);
       }
       return true;
     }
@@ -1015,14 +965,13 @@ export async function handleSozGroupMessage(msg: {
             })
             .catch(() => {});
         }
-        const leakedWord = escapeHtml(game.secretWord);
         await advanceRoundFlow({
           game,
           players,
           winnerTelegramId: null,
           excludeDescriberId: senderPlayer.telegramId,
           transitionNotice: [
-            `🚫 <b>Qoida buzildi!</b> ${formatUzMention(senderPlayer)} yashirin so‘zni guruhda aytib qo‘ydi («<b>${leakedWord}</b>»).`,
+            `🚫 <b>Qoida buzildi!</b> ${formatUzMention(senderPlayer)} yashirin so‘zni guruhda yozib qo‘ydi.`,
             'Raund bekor qilindi va ochko berilmadi. Navbat keyingi o‘yinchiga o‘tkaziladi!',
           ].join('\n'),
         });
@@ -1040,7 +989,6 @@ export async function handleSozGroupMessage(msg: {
     // 2. Message sent by a guessing active player
     if (doesMessageGuessSecretWord(msg.text, game.secretWord)) {
       clearSozGameTimers(game.gameId);
-      const guessedWord = escapeHtml(game.secretWord);
       const updatedProjected = players.map((p) =>
         p.telegramId === senderPlayer.telegramId
           ? { ...p, score: p.score + 1, roundsWon: p.roundsWon + 1 }
@@ -1054,8 +1002,8 @@ export async function handleSozGroupMessage(msg: {
         preferredNextDescriberId: senderPlayer.telegramId,
         transitionNotice: [
           `🎉 <b>TO‘G‘RI JAVOB!</b>`,
-          `🏆 ${formatUzMention(senderPlayer)} «<b>${guessedWord}</b>» so‘zini birinchi bo‘lib topdi va <b>+1 ochko</b> oldi!`,
-          `🎯 Endi navbat ${formatUzMention(senderPlayer)} da — yangi yashirin so‘z shaxsiy chatga yuborildi!`,
+          `🏆 ${formatUzMention(senderPlayer)} yashirin so‘zni birinchi bo‘lib to‘g‘ri topdi va <b>+1 ochko</b> oldi!`,
+          `🎯 Endi navbat ${formatUzMention(senderPlayer)} da — yangi raunddagi <b>«👁 So'zni ko'rish»</b> tugmasini bosing!`,
         ].join('\n\n'),
       });
       return true;
@@ -1163,6 +1111,51 @@ export async function handleSozCallbackQuery(
     const game = await getSozGameById(gameId);
     if (!game) {
       await answerCallback(query.id, '❌ Bu o‘yin allaqachon tugagan.', true);
+      return;
+    }
+
+    if (action === 'reveal') {
+      const roundParam = parts[3] ? Number(parts[3]) : null;
+      if (game.status === 'finished' || game.status === 'cancelled') {
+        await answerCallback(query.id, 'ℹ️ Bu o‘yin allaqachon yakunlangan.', true);
+        return;
+      }
+      if (game.status === 'registration') {
+        await answerCallback(query.id, 'ℹ️ O‘yin hali boshlanmagan.', true);
+        return;
+      }
+      if (game.describerTelegramId === null || query.from.id !== game.describerTelegramId) {
+        await answerCallback(query.id, '⛔ Bu sizning navbatingiz emas!', true);
+        return;
+      }
+      if (
+        roundParam !== null &&
+        Number.isFinite(roundParam) &&
+        roundParam !== game.roundNumber
+      ) {
+        await answerCallback(query.id, '⛔ Bu raund allaqachon yakunlangan!', true);
+        return;
+      }
+      if (game.status !== 'active') {
+        await answerCallback(
+          query.id,
+          '⏸ O‘yin hozir pauzada. Davom ettirilgandan keyin so‘zni ko‘rishingiz mumkin.',
+          true,
+        );
+        return;
+      }
+      if (!game.secretWord) {
+        await answerCallback(query.id, '⚠️ Bu raund uchun yashirin so‘z topilmadi.', true);
+        return;
+      }
+
+      const categoryLine = game.secretCategory ? `\n📂 Kategoriya: ${game.secretCategory}` : '';
+      const alertText = [
+        '🔐 Sizning yashirin so‘zingiz:',
+        `«${game.secretWord}»${categoryLine}`,
+        '🤫 So‘zni guruhda aytmasdan tushuntiring!',
+      ].join('\n');
+      await answerCallback(query.id, alertText, true);
       return;
     }
 
@@ -1340,10 +1333,7 @@ export async function handleSozCallbackQuery(
         return;
       }
 
-      const prepared = await prepareDescriberWithPmDelivery({
-        chatId: game.chatId,
-        chatTitle: game.chatTitle,
-        roundNumber: 1,
+      const prepared = selectNextDescriberAndWord({
         activePlayers,
         usedWords: game.usedWords,
       });
@@ -1351,7 +1341,7 @@ export async function handleSozCallbackQuery(
       if (!prepared) {
         await answerCallback(
           query.id,
-          '⚠️ O‘yinchilarga shaxsiy xabar yuborib bo‘lmadi. Barcha botda /start bosganiga ishonch hosil qiling.',
+          '⚠️ O‘yinchilarni tanlab bo‘lmadi.',
           true,
         );
         return;
@@ -1437,9 +1427,13 @@ export async function handleSozCallbackQuery(
       if (!paused) return;
 
       await answerCallback(query.id, '⏸ O‘yin pauzaga qo‘yildi.', false);
+      await clearRoundMessageButtons(paused.chatId, paused.roundMessageId);
       const players = await getSozPlayers(paused.gameId);
       const payload = buildActiveRoundPayload(paused, players);
-      await sendGroupMessage(paused.chatId, payload.text, payload.reply_markup);
+      const msgId = await sendGroupMessage(paused.chatId, payload.text, payload.reply_markup);
+      if (msgId) {
+        await setSozRoundMessageId(paused.gameId, msgId);
+      }
       return;
     }
 
@@ -1475,9 +1469,13 @@ export async function handleSozCallbackQuery(
       if (!resumed) return;
 
       await answerCallback(query.id, '▶️ O‘yin davom ettirildi!', false);
+      await clearRoundMessageButtons(resumed.chatId, resumed.roundMessageId);
       const players = await getSozPlayers(resumed.gameId);
       const payload = buildActiveRoundPayload(resumed, players);
-      await sendGroupMessage(resumed.chatId, payload.text, payload.reply_markup);
+      const msgId = await sendGroupMessage(resumed.chatId, payload.text, payload.reply_markup);
+      if (msgId) {
+        await setSozRoundMessageId(resumed.gameId, msgId);
+      }
 
       scheduleSozRoundTimers({
         gameId: resumed.gameId,
@@ -1512,7 +1510,8 @@ export async function handleSozCallbackQuery(
         players,
         winnerTelegramId: null,
         excludeDescriberId: game.describerTelegramId,
-        transitionNotice: `⏭ Administrator qarori bilan raund o‘tkazib yuborildi. Yashirin so‘z «<b>${escapeHtml(game.secretWord ?? '')}</b>» edi.`,
+        transitionNotice:
+          '⏭ Administrator qarori bilan raund o‘tkazib yuborildi. Navbat keyingi o‘yinchiga o‘tkazildi!',
       });
       return;
     }
